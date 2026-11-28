@@ -71,6 +71,10 @@ pub use goog_cc_network_control::{GoogCcConfig, GoogCcNetworkController};
 pub use probe_bitrate_estimator::{
     ProbeBitrateEstimator, ProbeClusterObservation, ProbeClusterStatus,
 };
+pub use remote_bitrate_estimator::{
+    AIMD_DECREASE_OFFSET, AIMD_DEFAULT_BACKOFF_FACTOR, AIMD_INCREASE_LIMIT_FACTOR,
+    AIMD_INCREASE_LIMIT_OFFSET,
+};
 pub use {
     alr_detector::AlrDetectorConfig, bitrate_estimator::BitrateEstimatorConfig,
     delay_based_bwe::BweSeparateAudioPacketsSettings,
