@@ -20,6 +20,65 @@ use crate::{
 
 use super::{RateControlInput, CONGESTION_CONTROLLER_MIN_BITRATE};
 
+/// The default back-off factor `beta_`, by which AIMD scales the measured
+/// throughput, the link capacity estimate and the network estimate's lower
+/// bound when it lowers its estimate.
+///
+/// It is libwebrtc's `kDefaultBackoffFactor`
+/// ([`aimd_rate_control.cc#35`](https://webrtc.googlesource.com/src/+/3075edeba1/modules/remote_bitrate_estimator/aimd_rate_control.cc#35)).
+/// AIMD applies `beta_` at
+/// [`#277`](https://webrtc.googlesource.com/src/+/3075edeba1/modules/remote_bitrate_estimator/aimd_rate_control.cc#277),
+/// [`#287`](https://webrtc.googlesource.com/src/+/3075edeba1/modules/remote_bitrate_estimator/aimd_rate_control.cc#287)
+/// and
+/// [`#336`](https://webrtc.googlesource.com/src/+/3075edeba1/modules/remote_bitrate_estimator/aimd_rate_control.cc#336).
+/// The `WebRTC-BweBackOffFactor` field trial,
+/// [`FieldTrials::bwe_back_off_factor`], sets `beta_` in its place. libwebrtc
+/// falls back to this default for a factor outside (0, 1)
+/// ([`#39`](https://webrtc.googlesource.com/src/+/3075edeba1/modules/remote_bitrate_estimator/aimd_rate_control.cc#39)),
+/// but the port takes the field trial's factor as it is.
+pub const AIMD_DEFAULT_BACKOFF_FACTOR: f64 = 0.85;
+
+/// The rate that AIMD subtracts from the backed-off throughput when it
+/// decreases the estimate on overuse.
+///
+/// The decrease's first candidate is `beta_ × throughput − 5kbit/s`, slightly
+/// below the measured throughput to get rid of any self-induced delay
+/// ([`aimd_rate_control.cc#278`](https://webrtc.googlesource.com/src/+/3075edeba1/modules/remote_bitrate_estimator/aimd_rate_control.cc#278)).
+/// AIMD subtracts this rate only from a backed-off throughput above it.
+/// `beta_` is the back-off factor, [`AIMD_DEFAULT_BACKOFF_FACTOR`] by default.
+/// The decrease continues from that candidate:
+///
+/// - A candidate above the current estimate becomes `beta_ × link capacity`,
+///   without this offset, if AIMD has a link capacity estimate
+///   ([`#287`](https://webrtc.googlesource.com/src/+/3075edeba1/modules/remote_bitrate_estimator/aimd_rate_control.cc#287)).
+/// - AIMD lowers the estimate to the candidate only if the candidate is below
+///   the current estimate, and keeps the estimate otherwise
+///   ([`#291`](https://webrtc.googlesource.com/src/+/3075edeba1/modules/remote_bitrate_estimator/aimd_rate_control.cc#291)).
+/// - Clamping can then raise the lowered estimate to `beta_ ×` the network
+///   estimate's lower bound, at most to the current estimate
+///   ([`#336`](https://webrtc.googlesource.com/src/+/3075edeba1/modules/remote_bitrate_estimator/aimd_rate_control.cc#336))
+///   and to the minimum configured bitrate
+///   ([`#338`](https://webrtc.googlesource.com/src/+/3075edeba1/modules/remote_bitrate_estimator/aimd_rate_control.cc#338)).
+pub const AIMD_DECREASE_OFFSET: DataRate = DataRate::from_kilobits_per_sec(5);
+
+/// The factor by which AIMD multiplies the measured throughput in the highest
+/// estimate that an increase reaches.
+///
+/// An increase raises the estimate to at most `1.5 × throughput + 10kbit/s`
+/// ([`aimd_rate_control.cc#239`](https://webrtc.googlesource.com/src/+/3075edeba1/modules/remote_bitrate_estimator/aimd_rate_control.cc#239)),
+/// to avoid unlimited bitrate increases. [`AIMD_INCREASE_LIMIT_OFFSET`] is the
+/// limit's other term.
+pub const AIMD_INCREASE_LIMIT_FACTOR: f64 = 1.5;
+
+/// The rate that AIMD adds to the scaled throughput in the highest estimate
+/// that an increase reaches, the limit that [`AIMD_INCREASE_LIMIT_FACTOR`]
+/// describes.
+///
+/// It allows a bit more lag at very low rates, so that the estimate doesn't
+/// easily get stuck if the encoder produces uneven outputs
+/// ([`aimd_rate_control.cc#239`](https://webrtc.googlesource.com/src/+/3075edeba1/modules/remote_bitrate_estimator/aimd_rate_control.cc#239)).
+pub const AIMD_INCREASE_LIMIT_OFFSET: DataRate = DataRate::from_kilobits_per_sec(10);
+
 // WebRTC-BweBackOffFactor
 #[derive(Debug, Clone)]
 pub struct BweBackOffFactor {
@@ -29,14 +88,12 @@ pub struct BweBackOffFactor {
 impl Default for BweBackOffFactor {
     fn default() -> Self {
         Self {
-            backoff_factor: Self::DEFAULT_BACKOFF_FACTOR,
+            backoff_factor: AIMD_DEFAULT_BACKOFF_FACTOR,
         }
     }
 }
 
 impl BweBackOffFactor {
-    const DEFAULT_BACKOFF_FACTOR: f64 = 0.85;
-
     pub fn validate(&mut self) {
         if self.backoff_factor >= 1.0 {
             tracing::warn!("Back-off factor must be less than 1.");
@@ -47,7 +104,7 @@ impl BweBackOffFactor {
         }
 
         tracing::warn!("Failed to parse parameters for AimdRateControl experiment from field trial string. Using default.");
-        self.backoff_factor = Self::DEFAULT_BACKOFF_FACTOR
+        self.backoff_factor = AIMD_DEFAULT_BACKOFF_FACTOR
     }
 }
 
@@ -117,7 +174,7 @@ impl Default for AimdRateControl {
             time_last_bitrate_decrease: Timestamp::minus_infinity(),
             time_first_throughput_estimate: Timestamp::minus_infinity(),
             bitrate_is_initialized: false,
-            beta: Self::DEFAULT_BACKOFF_FACTOR,
+            beta: AIMD_DEFAULT_BACKOFF_FACTOR,
             in_alr: false,
             rtt: Self::DEFAULT_RTT,
             send_side: false,
@@ -132,7 +189,6 @@ impl Default for AimdRateControl {
 
 impl AimdRateControl {
     const DEFAULT_RTT: TimeDelta = TimeDelta::from_millis(200);
-    const DEFAULT_BACKOFF_FACTOR: f64 = 0.85;
 
     pub fn new(field_trials: &FieldTrials, send_side: bool) -> Self {
         tracing::debug!(
@@ -321,7 +377,7 @@ impl AimdRateControl {
                 // bitrate increases. We allow a bit more lag at very low rates to not too
                 // easily get stuck if the encoder produces uneven outputs.
                 let mut increase_limit: DataRate =
-                    1.5 * estimated_throughput + DataRate::from_kilobits_per_sec(10);
+                    AIMD_INCREASE_LIMIT_FACTOR * estimated_throughput + AIMD_INCREASE_LIMIT_OFFSET;
                 if self.send_side && self.in_alr && self.no_bitrate_increase_in_alr {
                     // Do not increase the delay based estimate in alr since the estimator
                     // will not be able to get transport feedback necessary to detect if
@@ -358,8 +414,8 @@ impl AimdRateControl {
                 // Set bit rate to something slightly lower than the measured throughput
                 // to get rid of any self-induced delay.
                 let mut decreased_bitrate: DataRate = estimated_throughput * self.beta;
-                if decreased_bitrate > DataRate::from_kilobits_per_sec(5) {
-                    decreased_bitrate -= DataRate::from_kilobits_per_sec(5);
+                if decreased_bitrate > AIMD_DECREASE_OFFSET {
+                    decreased_bitrate -= AIMD_DECREASE_OFFSET;
                 }
 
                 if decreased_bitrate > self.current_bitrate {
