@@ -327,20 +327,15 @@ impl DelayBasedBwe {
             return;
         };
         let newest_send_time = newest.sent_packet.send_time;
-        self.recent_delays.push_back(FeedbackDelays {
-            newest_send_time,
-            newest: delay(newest),
-            min: fresh().map(delay).min().expect("a packet is fresh"),
-            detector_samples,
-        });
+        // The detector's oldest sample compares a group with the one before it, and the feedback that holds the first
+        // packet of that earlier group gets the sample before it. So keep two samples more than the window, before this
+        // feedback, as the detector can first report overuse at any of its packets.
         let mut samples: usize = self
             .recent_delays
             .iter()
             .map(|delays| delays.detector_samples)
             .sum();
         while let Some(oldest) = self.recent_delays.front() {
-            // The detector's oldest sample compares a group with the one before it, and the feedback that holds the
-            // first packet of that earlier group gets the sample before it. So keep two samples more than the window.
             if newest_send_time - oldest.newest_send_time <= Self::RECENT_DELAY_WINDOW
                 || samples - oldest.detector_samples < self.detector_window + 2
             {
@@ -350,6 +345,12 @@ impl DelayBasedBwe {
             self.recent_delays.pop_front();
             self.history_complete = true;
         }
+        self.recent_delays.push_back(FeedbackDelays {
+            newest_send_time,
+            newest: delay(newest),
+            min: fresh().map(delay).min().expect("a packet is fresh"),
+            detector_samples,
+        });
     }
 
     pub fn on_rtt_update(&mut self, avg_rtt: TimeDelta) {
@@ -2150,6 +2151,84 @@ mod test {
             (
                 (48..100).step_by(5).collect(),
                 vec![(48, RtcEventOveruseDrainCheck { cut: true })]
+            )
+        );
+    }
+
+    /// The history keeps the delay from before a rise up to the packet where
+    /// the detector first reports it, also when the rest of that feedback
+    /// adds samples. With a detector window of 40 samples, one packet every
+    /// 50ms and three to a feedback, the delay steps from 0 to a standing
+    /// 1,500ms at packet 3. The detector first reports overuse at packet 42,
+    /// in the feedback of packets 42 to 44, and libwebrtc cuts there. The
+    /// drain check waits from there and cuts 300ms later, in the feedback of
+    /// packets 48 to 50. Cuts and events go by a feedback's last packet.
+    #[test]
+    fn overuse_drain_check_keeps_the_delay_before_a_rise_through_the_feedback() {
+        let cuts_and_drain_checks = |max_wait| {
+            let event_log = Arc::new(RecordingRtcEventLog::default());
+            let field_trials = FieldTrials {
+                trendline_estimator_settings: TrendlineEstimatorSettings {
+                    window_size: 40,
+                    ..Default::default()
+                },
+                overuse_drain_check: OveruseDrainCheckSettings {
+                    max_wait,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bwe = DelayBasedBwe::new(&field_trials, event_log.clone());
+            bwe.set_start_bitrate(DataRate::from_kilobits_per_sec(330));
+            bwe.on_rtt_update(TimeDelta::from_millis(50));
+            let mut estimate = DataRate::from_kilobits_per_sec(330);
+            let (mut cuts, mut drain_checks) = (Vec::new(), Vec::new());
+            for first in (0..90).step_by(3) {
+                let packet_feedbacks: Vec<_> = (first..first + 3)
+                    .map(|i| {
+                        let send_time =
+                            Timestamp::from_seconds(100) + TimeDelta::from_millis(50 * i);
+                        let delay = TimeDelta::from_millis(if i < 3 { 0 } else { 1500 });
+                        PacketResult {
+                            sent_packet: SentPacket {
+                                send_time,
+                                size: DataSize::from_bytes(1200),
+                                sequence_number: i,
+                                ..Default::default()
+                            },
+                            receive_time: send_time + delay,
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+                let feedback = TransportPacketsFeedback {
+                    feedback_time: packet_feedbacks.last().unwrap().receive_time,
+                    packet_feedbacks,
+                    ..Default::default()
+                };
+                let acked = Some(DataRate::from_kilobits_per_sec(96));
+                let result =
+                    bwe.incoming_packet_feedback_vector(&feedback, acked, None, None, false);
+                if result.updated && result.target_bitrate < estimate {
+                    cuts.push(first + 2);
+                }
+                if result.updated {
+                    estimate = result.target_bitrate;
+                }
+                for event in event_log.take() {
+                    if let RtcEvent::OveruseDrainCheck(drain_check) = event {
+                        drain_checks.push((first + 2, drain_check));
+                    }
+                }
+            }
+            (cuts, drain_checks)
+        };
+        assert_eq!(cuts_and_drain_checks(None), (vec![44], vec![]));
+        assert_eq!(
+            cuts_and_drain_checks(Some(TimeDelta::from_millis(300))),
+            (
+                vec![50],
+                vec![(50, RtcEventOveruseDrainCheck { cut: true })]
             )
         );
     }
