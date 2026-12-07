@@ -86,7 +86,8 @@ enum DrainCheckState {
 #[derive(Clone, Copy)]
 struct PendingOveruse {
     since: Timestamp,
-    /// The smallest one-way delay in the feedback of the [`DelayBasedBwe::RECENT_DELAY_WINDOW`] before the overuse.
+    /// The smallest one-way delay of the packets sent in the [`DelayBasedBwe::RECENT_DELAY_WINDOW`] before the
+    /// overuse.
     delay_before: TimeDelta,
 }
 
@@ -145,8 +146,9 @@ pub struct DelayBasedBwe {
     prev_state: BandwidthUsage,
 
     overuse_drain_check: OveruseDrainCheckSettings,
-    // The feedback time and the smallest one-way delay (receive time minus send time, clock offset included) of each
-    // feedback in the last `RECENT_DELAY_WINDOW`, newest last.
+    // For each feedback whose packets were sent in the last `RECENT_DELAY_WINDOW`: the newest send time and the
+    // smallest one-way delay (receive time minus send time, clock offset included), newest last. Kept only with a
+    // `max_wait`.
     recent_delays: VecDeque<(Timestamp, TimeDelta)>,
     drain_check_state: DrainCheckState,
 }
@@ -241,18 +243,8 @@ impl DelayBasedBwe {
             // against building very large network queues.
             return DelayBasedBweResult::default();
         }
-        let min_delay = packet_feedback_vector
-            .iter()
-            .map(|packet| packet.receive_time - packet.sent_packet.send_time)
-            .min()
-            .expect("the feedback holds a packet");
-        self.recent_delays.push_back((msg.feedback_time, min_delay));
-        while self
-            .recent_delays
-            .front()
-            .is_some_and(|&(time, _)| msg.feedback_time - time > Self::RECENT_DELAY_WINDOW)
-        {
-            self.recent_delays.pop_front();
+        if self.overuse_drain_check.max_wait.is_some() {
+            self.record_delay(&packet_feedback_vector);
         }
         self.rate_control.set_in_application_limited_region(in_alr);
         self.rate_control
@@ -265,6 +257,33 @@ impl DelayBasedBwe {
             in_alr,
             msg.feedback_time,
         )
+    }
+
+    /// Records the smallest one-way delay of the packets in a feedback for the drain check.
+    fn record_delay(&mut self, packets: &[PacketResult]) {
+        // Skip the packets sent before the newest one of earlier feedback, as the delay detectors do. A late feedback
+        // with packets from before a delay rise would make the delay look as if it fell back.
+        let newest_before = self.recent_delays.back().map(|&(send_time, _)| send_time);
+        let fresh = || {
+            packets.iter().filter(move |packet| {
+                newest_before.is_none_or(|time| packet.sent_packet.send_time > time)
+            })
+        };
+        let Some(newest) = fresh().map(|packet| packet.sent_packet.send_time).max() else {
+            return;
+        };
+        let min_delay = fresh()
+            .map(|packet| packet.receive_time - packet.sent_packet.send_time)
+            .min()
+            .expect("a packet is fresh");
+        self.recent_delays.push_back((newest, min_delay));
+        while self
+            .recent_delays
+            .front()
+            .is_some_and(|&(send_time, _)| newest - send_time > Self::RECENT_DELAY_WINDOW)
+        {
+            self.recent_delays.pop_front();
+        }
     }
 
     pub fn on_rtt_update(&mut self, avg_rtt: TimeDelta) {
@@ -1617,14 +1636,17 @@ mod test {
         );
     }
 
-    /// Feeds 100 packets sent 10ms apart, one per feedback, whose delays come
-    /// from `delay_ms`, with a start bitrate of 500kbps, a round trip of 50ms,
-    /// an acknowledged rate of 300kbps and the drain check's `max_wait`. Returns the index of the
-    /// first packet whose feedback lowered the estimate, and the drain check
-    /// events that each packet logged, by its index.
+    /// Feeds packets sent 10ms apart, one per feedback in the order of
+    /// `packets`, whose delays come from `delay_ms`, with a start bitrate of
+    /// 500kbps, a round trip of 50ms, an acknowledged rate of 300kbps and the
+    /// drain check's `max_wait`. A feedback that comes late keeps the time of
+    /// the feedback before it. Returns the index of the first packet whose
+    /// feedback lowered the estimate, and the drain check events that each
+    /// packet logged, by its index.
     fn drain_check_run(
         max_wait: Option<TimeDelta>,
         delay_ms: impl Fn(i64) -> i64,
+        packets: impl IntoIterator<Item = i64>,
     ) -> (Option<i64>, Vec<(i64, RtcEventOveruseDrainCheck)>) {
         let event_log = Arc::new(RecordingRtcEventLog::default());
         let mut bwe = DelayBasedBwe::new(
@@ -1642,11 +1664,13 @@ mod test {
         bwe.on_rtt_update(TimeDelta::from_millis(50));
         let mut first_cut = None;
         let mut drain_checks = Vec::new();
-        for i in 0..100 {
+        let mut feedback_time = Timestamp::from_seconds(100);
+        for i in packets {
             let send_time = Timestamp::from_seconds(100) + TimeDelta::from_millis(10 * i);
             let receive_time = send_time + TimeDelta::from_millis(delay_ms(i));
+            feedback_time = feedback_time.max(receive_time);
             let feedback = TransportPacketsFeedback {
-                feedback_time: receive_time,
+                feedback_time,
                 packet_feedbacks: vec![PacketResult {
                     sent_packet: SentPacket {
                         send_time,
@@ -1707,20 +1731,38 @@ mod test {
         };
         let wait = Some(TimeDelta::from_millis(300));
         let ended = |cut| RtcEventOveruseDrainCheck { cut };
-        assert_eq!(drain_check_run(None, spike), (Some(26), vec![]));
+        assert_eq!(drain_check_run(None, spike, 0..100), (Some(26), vec![]));
         assert_eq!(
-            drain_check_run(wait, spike),
+            drain_check_run(wait, spike, 0..100),
             (None, vec![(39, ended(false))])
         );
         for queue in [growing, drained_after_cut] {
             assert_eq!(
-                drain_check_run(wait, queue),
+                drain_check_run(wait, queue, 0..100),
                 (Some(47), vec![(47, ended(true))])
             );
         }
         assert_eq!(
-            drain_check_run(wait, standing),
+            drain_check_run(wait, standing, 0..100),
             (Some(52), vec![(52, ended(true))])
+        );
+    }
+
+    /// A late feedback with a packet sent before the delay rose does not end a
+    /// wait. When packet 5, with a delay of 10ms, comes after packet 30, the
+    /// growing delay of 2ms per packet still cuts once, at packet 48. If its
+    /// low delay counted, packet 5 would end the wait without a cut, and the
+    /// cut would come only at packet 56.
+    #[test]
+    fn overuse_drain_check_skips_late_packets() {
+        let late = (0..5).chain(6..31).chain([5]).chain(31..100);
+        let wait = Some(TimeDelta::from_millis(300));
+        assert_eq!(
+            drain_check_run(wait, |i| 2 * i, late),
+            (
+                Some(48),
+                vec![(48, RtcEventOveruseDrainCheck { cut: true })]
+            )
         );
     }
 
