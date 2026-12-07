@@ -543,57 +543,57 @@ impl DelayBasedBwe {
             return Some(usage);
         };
         let tolerance = self.overuse_drain_check.tolerance;
-        let pending = match self.drain_check_state {
-            DrainCheckState::Waiting(pending) => pending,
+        match self.drain_check_state {
+            DrainCheckState::Idle => {}
             DrainCheckState::Cut => return Some(usage),
-            DrainCheckState::Idle => {
-                if usage != BandwidthUsage::Overusing {
-                    return Some(usage);
+            DrainCheckState::Waiting(pending) => {
+                // Only feedback after the one that started the wait can show that the delay fell back.
+                if latest.newest_send_time <= pending.newest_send_time
+                    || latest.min > pending.delay_before + tolerance
+                {
+                    if at_time - pending.since < max_wait {
+                        return None;
+                    }
+                    // The queue is still there. Drop the estimate, even if the detector has calmed down meanwhile.
+                    self.drain_check_state = if usage == BandwidthUsage::Overusing {
+                        DrainCheckState::Cut
+                    } else {
+                        DrainCheckState::Idle
+                    };
+                    self.event_log
+                        .log(RtcEvent::OveruseDrainCheck(RtcEventOveruseDrainCheck {
+                            cut: true,
+                        }));
+                    return Some(BandwidthUsage::Overusing);
                 }
-                let delay_before = self
-                    .recent_delays
-                    .iter()
-                    .map(|delays| delays.min)
-                    .min()
-                    .expect("the history holds the latest delay");
-                if latest.newest <= delay_before + tolerance {
-                    // The delay has fallen back already, as after a spike that drained while the detector still
-                    // reports it. Hold the estimate, but start no wait, so that each wait logs one event.
-                    return None;
-                }
-                PendingOveruse {
-                    since: at_time,
-                    newest_send_time: latest.newest_send_time,
-                    delay_before,
-                }
+                // The delay fell back by itself: the path delivered all that we sent, so the rise was a spike and not
+                // a queue of ours. The same feedback can hold the start of a new rise, so go on as without a wait.
+                self.drain_check_state = DrainCheckState::Idle;
+                self.event_log
+                    .log(RtcEvent::OveruseDrainCheck(RtcEventOveruseDrainCheck {
+                        cut: false,
+                    }));
             }
-        };
-        if latest.newest_send_time > pending.newest_send_time
-            && latest.min <= pending.delay_before + tolerance
-        {
-            // The delay fell back by itself: the path delivered all that we sent, so the rise was a spike and not a
-            // queue of ours. The detector can report overuse for a while longer, from the delays before the fall.
-            self.drain_check_state = DrainCheckState::Idle;
-            self.event_log
-                .log(RtcEvent::OveruseDrainCheck(RtcEventOveruseDrainCheck {
-                    cut: false,
-                }));
-            return (usage != BandwidthUsage::Overusing).then_some(usage);
         }
-        if at_time - pending.since >= max_wait {
-            // The queue is still there. Drop the estimate, even if the detector has calmed down meanwhile.
-            self.drain_check_state = if usage == BandwidthUsage::Overusing {
-                DrainCheckState::Cut
-            } else {
-                DrainCheckState::Idle
-            };
-            self.event_log
-                .log(RtcEvent::OveruseDrainCheck(RtcEventOveruseDrainCheck {
-                    cut: true,
-                }));
-            return Some(BandwidthUsage::Overusing);
+        if usage != BandwidthUsage::Overusing {
+            return Some(usage);
         }
-        self.drain_check_state = DrainCheckState::Waiting(pending);
+        let delay_before = self
+            .recent_delays
+            .iter()
+            .map(|delays| delays.min)
+            .min()
+            .expect("the history holds the latest delay");
+        if latest.newest <= delay_before + tolerance {
+            // The delay has fallen back, though the detector can report overuse for a while longer, from the delays
+            // before the fall. Hold the estimate, but start no wait, so that each wait logs one event.
+            return None;
+        }
+        self.drain_check_state = DrainCheckState::Waiting(PendingOveruse {
+            since: at_time,
+            newest_send_time: latest.newest_send_time,
+            delay_before,
+        });
         None
     }
 }
@@ -1741,6 +1741,15 @@ mod test {
         packets.into_iter().map(|i| vec![i])
     }
 
+    /// One feedback for every 16 of `packets`, in their order.
+    fn sixteen_each(packets: std::ops::Range<i64>) -> Vec<Vec<i64>> {
+        packets
+            .collect::<Vec<_>>()
+            .chunks(16)
+            .map(<[i64]>::to_vec)
+            .collect()
+    }
+
     /// With the drain check, an overuse waits for the delay to fall back.
     ///
     /// The estimate climbs from 330kbps until a rise of 2ms per packet makes
@@ -1837,24 +1846,44 @@ mod test {
     #[test]
     fn overuse_drain_check_waits_for_a_rise_within_a_feedback() {
         let delay_ms = |i: i64| if i < 20 { 0 } else { 20 };
-        let feedbacks = || {
-            (0..100)
-                .collect::<Vec<i64>>()
-                .chunks(16)
-                .map(<[i64]>::to_vec)
-                .collect::<Vec<_>>()
-        };
         let wait = Some(TimeDelta::from_millis(300));
         assert_eq!(
-            drain_check_run(None, delay_ms, feedbacks()),
+            drain_check_run(None, delay_ms, sixteen_each(0..100)),
             (vec![31], vec![])
         );
         assert_eq!(
-            drain_check_run(wait, delay_ms, feedbacks()),
+            drain_check_run(wait, delay_ms, sixteen_each(0..100)),
             (
                 vec![63],
                 vec![(63, RtcEventOveruseDrainCheck { cut: true })]
             )
+        );
+    }
+
+    /// A feedback that ends a wait without a cut can also start the next wait.
+    /// Feedback comes every 16 packets. The delay steps from 0 to 20ms at
+    /// packet 20, which waits from the feedback of packet 31 on. It falls back
+    /// by packet 37 and rises to a standing 40ms from packet 39 on, in the same
+    /// feedback of packets 32 to 47, where libwebrtc cuts for the second time.
+    /// That feedback ends the first wait without a cut and starts the second,
+    /// which cuts at packet 79.
+    #[test]
+    fn overuse_drain_check_waits_again_in_the_feedback_that_ends_a_wait() {
+        let delay_ms = |i: i64| match i {
+            ..=19 => 0,
+            20..=33 => 20,
+            34..=38 => (20 - 5 * (i - 33)).max(0),
+            _ => 40,
+        };
+        let wait = Some(TimeDelta::from_millis(300));
+        let ended = |cut| RtcEventOveruseDrainCheck { cut };
+        assert_eq!(
+            drain_check_run(None, delay_ms, sixteen_each(0..100)),
+            (vec![31, 47], vec![])
+        );
+        assert_eq!(
+            drain_check_run(wait, delay_ms, sixteen_each(0..100)),
+            (vec![79], vec![(47, ended(false)), (79, ended(true))])
         );
     }
 
