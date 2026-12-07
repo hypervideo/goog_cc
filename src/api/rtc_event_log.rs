@@ -61,7 +61,8 @@ impl RtcEventLog for RtcEventLogNull {
 
 /// An event that goog_cc logs, one variant for each of libwebrtc's `RtcEvent`
 /// types that goog_cc creates
-/// ([`rtc_event.h`](https://webrtc.googlesource.com/src/+/3075edeba1/api/rtc_event_log/rtc_event.h)).
+/// ([`rtc_event.h`](https://webrtc.googlesource.com/src/+/3075edeba1/api/rtc_event_log/rtc_event.h)),
+/// plus [`RtcEventOveruseDrainCheck`], which libwebrtc does not have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtcEvent {
     AlrState(RtcEventAlrState),
@@ -71,6 +72,17 @@ pub enum RtcEvent {
     ProbeResultFailure(RtcEventProbeResultFailure),
     ProbeResultSuccess(RtcEventProbeResultSuccess),
     RemoteEstimate(RtcEventRemoteEstimate),
+    OveruseDrainCheck(RtcEventOveruseDrainCheck),
+}
+
+/// Not in libwebrtc: an overuse that waited for the delay to fall back ended,
+/// with a cut of the delay-based estimate or without one (see
+/// [`OveruseDrainCheckSettings`](crate::OveruseDrainCheckSettings)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtcEventOveruseDrainCheck {
+    /// Whether the delay stayed high until the wait was over, so the estimate
+    /// dropped. `false` means the delay fell back and the estimate stayed.
+    pub cut: bool,
 }
 
 #[cfg(test)]

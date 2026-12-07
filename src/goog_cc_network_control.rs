@@ -2396,6 +2396,7 @@ mod test {
             RtcEvent::ProbeResultFailure(_) => "probe_result_failure",
             RtcEvent::ProbeResultSuccess(_) => "probe_result_success",
             RtcEvent::RemoteEstimate(_) => "remote_estimate",
+            RtcEvent::OveruseDrainCheck(_) => "overuse_drain_check",
         };
         let mut kinds: Vec<_> = events.iter().map(kind).collect();
         kinds.sort_unstable();
