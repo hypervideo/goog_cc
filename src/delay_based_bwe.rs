@@ -327,9 +327,10 @@ impl DelayBasedBwe {
             .map(|delays| delays.detector_samples)
             .sum();
         while let Some(oldest) = self.recent_delays.front() {
-            // Keep one sample more than the detector's window: a sample compares a group with the one before it.
+            // The detector's oldest sample compares a group with the one before it, and the feedback that holds the first
+            // packet of that earlier group gets the sample before it. So keep two samples more than the window.
             if newest_send_time - oldest.newest_send_time <= Self::RECENT_DELAY_WINDOW
-                || samples - oldest.detector_samples <= self.detector_window
+                || samples - oldest.detector_samples < self.detector_window + 2
             {
                 break;
             }
@@ -2106,6 +2107,28 @@ mod test {
         assert_eq!(
             drain_check_run(wait, delay_ms, one_each(paused)),
             (vec![], vec![])
+        );
+    }
+
+    /// At startup, the history reaches back before a rise that comes soon.
+    /// Packets go out every 100ms, three to a feedback, and the delay steps
+    /// from 0 to a standing 800ms at the 4th packet. libwebrtc cuts from the
+    /// 24th packet on. The drain check waits from there and cuts at the 27th.
+    #[test]
+    fn overuse_drain_check_keeps_the_delay_before_an_early_rise() {
+        let wait = Some(TimeDelta::from_millis(300));
+        let delay_ms = |i: i64| if i < 30 { 0 } else { 800 };
+        let feedbacks = || (0..60).map(|k| vec![30 * k, 30 * k + 10, 30 * k + 20]);
+        assert_eq!(
+            drain_check_run(None, delay_ms, feedbacks()),
+            (vec![230, 260, 290], vec![])
+        );
+        assert_eq!(
+            drain_check_run(wait, delay_ms, feedbacks()),
+            (
+                vec![260, 290],
+                vec![(260, RtcEventOveruseDrainCheck { cut: true })]
+            )
         );
     }
 
