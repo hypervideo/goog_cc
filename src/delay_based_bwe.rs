@@ -357,6 +357,17 @@ impl DelayBasedBwe {
         true
     }
 
+    /// Not in libwebrtc: sets [`OveruseDrainCheckSettings::max_wait`] on a running estimator. A running wait takes the
+    /// new length. `None` ends a running wait without a cut or an event and drops the delay history, so the estimator
+    /// acts as libwebrtc from then on. Turned on, the history starts with the next feedback.
+    pub fn set_overuse_drain_check_max_wait(&mut self, max_wait: Option<TimeDelta>) {
+        self.overuse_drain_check.max_wait = max_wait;
+        if max_wait.is_none() {
+            self.recent_delays.clear();
+            self.drain_check_state = DrainCheckState::Idle;
+        }
+    }
+
     pub fn set_start_bitrate(&mut self, start_bitrate: DataRate) {
         tracing::debug!("BWE Setting start bitrate to: {:?}", start_bitrate);
         self.rate_control.set_start_bitrate(start_bitrate);
@@ -613,6 +624,17 @@ impl DelayBasedBwe {
             }
         }
         if usage != BandwidthUsage::Overusing {
+            return Some(usage);
+        }
+        let samples: usize = self
+            .recent_delays
+            .iter()
+            .map(|delays| delays.detector_samples)
+            .sum();
+        if samples < self.detector_window {
+            // The check was turned on while the estimator ran, and the history does not yet reach back as far as the
+            // detector, so it may hold no delay from before the rise. Act as libwebrtc until it does. When the
+            // estimator starts with the check, the detector needs a full window before it can report overuse.
             return Some(usage);
         }
         let delay_before = self
@@ -1708,33 +1730,30 @@ mod test {
         delay_ms: impl Fn(i64) -> i64,
         feedbacks: impl IntoIterator<Item = Vec<i64>>,
     ) -> (Vec<i64>, Vec<(i64, RtcEventOveruseDrainCheck)>) {
-        drain_check_run_spaced(TimeDelta::from_millis(10), max_wait, delay_ms, feedbacks)
+        drain_check_run_spaced(
+            TimeDelta::from_millis(10),
+            |_| max_wait,
+            delay_ms,
+            feedbacks,
+        )
     }
 
     /// Feeds packets sent `spacing` apart, whose delays come from `delay_ms`,
     /// in the feedbacks of `feedbacks`, with a start bitrate of 330kbps, a round
     /// trip of 50ms, an acknowledged rate that falls from 300kbps by 1kbps per
     /// feedback, so that each cut lowers the estimate, and the drain check's
-    /// `max_wait`. A feedback that comes late keeps the time of the feedback
-    /// before it. Returns the feedbacks that lowered the estimate, and the
+    /// `max_wait`, which the estimator gets before each feedback, by the index
+    /// of the feedback's last packet. A feedback that comes late keeps the time
+    /// of the feedback before it. Returns the feedbacks that lowered the estimate, and the
     /// drain check events, each by the index of the feedback's last packet.
     fn drain_check_run_spaced(
         spacing: TimeDelta,
-        max_wait: Option<TimeDelta>,
+        max_wait: impl Fn(i64) -> Option<TimeDelta>,
         delay_ms: impl Fn(i64) -> i64,
         feedbacks: impl IntoIterator<Item = Vec<i64>>,
     ) -> (Vec<i64>, Vec<(i64, RtcEventOveruseDrainCheck)>) {
         let event_log = Arc::new(RecordingRtcEventLog::default());
-        let mut bwe = DelayBasedBwe::new(
-            &FieldTrials {
-                overuse_drain_check: OveruseDrainCheckSettings {
-                    max_wait,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            event_log.clone(),
-        );
+        let mut bwe = DelayBasedBwe::new(&FieldTrials::default(), event_log.clone());
         let mut estimate = DataRate::from_kilobits_per_sec(330);
         bwe.set_start_bitrate(estimate);
         bwe.on_rtt_update(TimeDelta::from_millis(50));
@@ -1743,6 +1762,7 @@ mod test {
         let mut feedback_time = Timestamp::from_seconds(100);
         for (n, packets) in feedbacks.into_iter().enumerate() {
             let last = *packets.last().expect("a feedback holds a packet");
+            bwe.set_overuse_drain_check_max_wait(max_wait(last));
             let packet_feedbacks = packets
                 .into_iter()
                 .map(|i| {
@@ -1959,11 +1979,11 @@ mod test {
         let delay_ms = |i: i64| if i < 2000 { 0 } else { 500 };
         let pairs = || (0..100).map(|k| vec![200 * k, 200 * k + 1]);
         assert_eq!(
-            drain_check_run_spaced(ms, None, delay_ms, pairs()),
+            drain_check_run_spaced(ms, |_| None, delay_ms, pairs()),
             ((4401..6000).step_by(200).collect(), vec![])
         );
         assert_eq!(
-            drain_check_run_spaced(ms, wait, delay_ms, pairs()),
+            drain_check_run_spaced(ms, |_| wait, delay_ms, pairs()),
             (
                 (4801..6000).step_by(200).collect(),
                 vec![(4801, ended(true))]
@@ -2011,6 +2031,49 @@ mod test {
         assert_eq!(
             delay_based_events(Some(TimeDelta::from_millis(300))),
             [delay_based(330_000, BandwidthUsage::Overusing)]
+        );
+    }
+
+    /// The wait can change while the estimator runs. A spike rises from packet
+    /// 50 on and falls back after packet 80, and libwebrtc cuts from packet 65
+    /// on. Turned on at packet 30, the wait lets it drain without a cut.
+    /// Turned on at packet 55, the history does not reach back as far as the
+    /// detector yet, so the estimator cuts at packets 65 and 70 as libwebrtc
+    /// does. Once the history is long enough, the rest of the overuse waits,
+    /// and the spike drains without a further cut. Turned off at packet
+    /// 31, while a growing delay waits since packet 22, it ends the wait
+    /// without an event, and AIMD cuts from packet 31 on each round trip, as in
+    /// libwebrtc.
+    #[test]
+    fn overuse_drain_check_changes_while_running() {
+        let late_spike = |i: i64| match i {
+            ..=49 => 0,
+            50..=80 => 2 * (i - 50),
+            _ => (60 - 6 * (i - 80)).max(0),
+        };
+        let ten_ms = TimeDelta::from_millis(10);
+        let wait = Some(TimeDelta::from_millis(300));
+        let libwebrtc_cuts = vec![65, 70, 75, 80, 91];
+        assert_eq!(
+            drain_check_run(None, late_spike, one_each(0..150)),
+            (libwebrtc_cuts.clone(), vec![])
+        );
+        let on_at = |at: i64| move |i: i64| if i < at { None } else { wait };
+        assert_eq!(
+            drain_check_run_spaced(ten_ms, on_at(30), late_spike, one_each(0..150)),
+            (vec![], vec![(89, RtcEventOveruseDrainCheck { cut: false })])
+        );
+        assert_eq!(
+            drain_check_run_spaced(ten_ms, on_at(55), late_spike, one_each(0..150)),
+            (
+                vec![65, 70],
+                vec![(87, RtcEventOveruseDrainCheck { cut: false })]
+            )
+        );
+        let off_at_31 = |i: i64| if i < 31 { wait } else { None };
+        assert_eq!(
+            drain_check_run_spaced(ten_ms, off_at_31, |i| 2 * i, one_each(0..100)),
+            ((31..100).step_by(5).collect(), vec![])
         );
     }
 

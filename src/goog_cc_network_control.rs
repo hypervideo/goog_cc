@@ -196,6 +196,21 @@ impl GoogCcNetworkController {
         }
     }
 
+    /// Not in libwebrtc: sets how long an overuse may wait for the delay to fall back (see
+    /// [`OveruseDrainCheckSettings::max_wait`]) on a running controller, so that the estimate need not start over.
+    ///
+    /// A running wait takes the new length. `None` ends a running wait without a cut or an event and drops the delay
+    /// history, so the controller acts as libwebrtc from the next feedback on. Turned on, the history starts with the
+    /// next feedback, and the controller acts as libwebrtc until the history reaches back as far as the delay
+    /// detector's window. The setting holds across route changes.
+    ///
+    /// [`OveruseDrainCheckSettings::max_wait`]: crate::OveruseDrainCheckSettings::max_wait
+    pub fn set_overuse_drain_check_max_wait(&mut self, max_wait: Option<TimeDelta>) {
+        self.field_trials.overuse_drain_check.max_wait = max_wait;
+        self.delay_based_bwe
+            .set_overuse_drain_check_max_wait(max_wait);
+    }
+
     /// The acknowledged bitrate goog_cc currently derives from transport
     /// feedback — the authoritative value it uses internally to bound the
     /// loss-based estimate. Exposed read-only for observability.
