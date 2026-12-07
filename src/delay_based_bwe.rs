@@ -93,8 +93,8 @@ enum DrainCheckState {
     Idle,
     /// An overuse waits for the delay to fall back, and the estimate holds.
     Waiting(PendingOveruse),
-    /// A wait ended with a cut, and the detector still reports overuse. The rest of this overuse acts as in
-    /// libwebrtc, where AIMD paces the further cuts.
+    /// The rest of this overuse acts as in libwebrtc, where AIMD paces the cuts: a wait ended with a cut, or the
+    /// overuse started before the history reached back far enough to judge it.
     Cut,
 }
 
@@ -170,6 +170,10 @@ pub struct DelayBasedBwe {
     // The samples in the delay detector's window, one for each send time group. At low packet rates, the detector can
     // report a rise more than `RECENT_DELAY_WINDOW` after it began, and the history must still reach back before it.
     detector_window: usize,
+    // Whether the history holds what it would if the check had run all along: every feedback since the delay detector
+    // started, or as much as the pruning keeps. It is false from turning the check on while the detector runs until the
+    // pruning first drops a feedback.
+    history_complete: bool,
     drain_check_state: DrainCheckState,
 }
 
@@ -214,6 +218,7 @@ impl DelayBasedBwe {
                 settings.validate();
                 settings.window_size
             },
+            history_complete: true,
             drain_check_state: DrainCheckState::Idle,
 
             // Note: Not initialized in C++ but this avoids needing an Option
@@ -336,6 +341,7 @@ impl DelayBasedBwe {
             }
             samples -= oldest.detector_samples;
             self.recent_delays.pop_front();
+            self.history_complete = true;
         }
     }
 
@@ -360,8 +366,12 @@ impl DelayBasedBwe {
 
     /// Not in libwebrtc: sets [`OveruseDrainCheckSettings::max_wait`] on a running estimator. A running wait takes the
     /// new length. `None` ends a running wait without a cut or an event and drops the delay history, so the estimator
-    /// acts as libwebrtc from then on. Turned on, the history starts with the next feedback.
+    /// acts as libwebrtc from then on. Turned on, the history starts with the next feedback. Until it reaches back as
+    /// far as if the check had run all along, which takes at least 2s, an overuse acts as libwebrtc until it ends.
     pub fn set_overuse_drain_check_max_wait(&mut self, max_wait: Option<TimeDelta>) {
+        if self.overuse_drain_check.max_wait.is_none() && max_wait.is_some() {
+            self.history_complete = false;
+        }
         self.overuse_drain_check.max_wait = max_wait;
         if max_wait.is_none() {
             self.recent_delays.clear();
@@ -420,6 +430,7 @@ impl DelayBasedBwe {
             // the history restarts with the detector.
             self.drain_check_state = DrainCheckState::Idle;
             self.recent_delays.clear();
+            self.history_complete = true;
         }
         self.last_seen_packet = at_time;
 
@@ -629,16 +640,10 @@ impl DelayBasedBwe {
         if usage != BandwidthUsage::Overusing {
             return Some(usage);
         }
-        let samples: usize = self
-            .recent_delays
-            .iter()
-            .map(|delays| delays.detector_samples)
-            .sum();
-        if samples < self.detector_window {
-            // The check was turned on while the estimator ran, and the history does not yet reach back as far as the
-            // detector, so it may hold no delay from before the rise. Let this overuse act as libwebrtc until it ends,
-            // as the history will not see its rise later either. When the estimator starts with the check, the
-            // detector needs a full window before it can report overuse.
+        if !self.history_complete {
+            // The check was turned on while the detector ran, and the history may hold no delay from before the rise,
+            // also for an overuse that the detector reports only later. Let this overuse act as libwebrtc until it ends,
+            // as the history will not see its rise later either.
             self.drain_check_state = DrainCheckState::Cut;
             return Some(usage);
         }
@@ -2049,38 +2054,44 @@ mod test {
     }
 
     /// The wait can change while the estimator runs. A spike rises from packet
-    /// 50 on and falls back after packet 80, and libwebrtc cuts from packet 65
-    /// on. Turned on at packet 30, the wait lets it drain without a cut.
-    /// Turned on at packet 55, the history does not reach back as far as the
-    /// detector when the overuse starts, so the whole overuse acts as in
-    /// libwebrtc. A growing delay waits from packet 22 on and cuts at packet 47
-    /// with a wait of 300ms. Turned off at packet 31, the wait ends without an
-    /// event, and AIMD cuts from packet 31 on each round trip, as in libwebrtc.
+    /// 250 on and falls back after packet 280, and libwebrtc cuts from packet
+    /// 261 on. Turned on at packet 20, more than 2s before, the wait lets it
+    /// drain without a cut. Turned on at packet 200, or at 255 during the rise,
+    /// the history may not reach back before the rise yet, so the whole
+    /// overuse acts as in libwebrtc. A growing delay waits from packet 22 on
+    /// and cuts at packet 47 with a wait of 300ms. Turned off at packet 31,
+    /// the wait ends without an event, and AIMD cuts from packet 31 on each
+    /// round trip, as in libwebrtc.
     /// Changed at packet 30, the running wait takes the new length: 200ms cut
     /// at packet 39, and 600ms at packet 72.
     #[test]
     fn overuse_drain_check_changes_while_running() {
         let late_spike = |i: i64| match i {
-            ..=49 => 0,
-            50..=80 => 2 * (i - 50),
-            _ => (60 - 6 * (i - 80)).max(0),
+            ..=249 => 0,
+            250..=280 => 2 * (i - 250),
+            _ => (60 - 6 * (i - 280)).max(0),
         };
         let ten_ms = TimeDelta::from_millis(10);
         let wait = Some(TimeDelta::from_millis(300));
-        let libwebrtc_cuts = vec![65, 70, 75, 80, 91];
+        let libwebrtc_cuts = vec![261, 266, 271, 276, 281];
         assert_eq!(
-            drain_check_run(None, late_spike, one_each(0..150)),
+            drain_check_run(None, late_spike, one_each(0..300)),
             (libwebrtc_cuts.clone(), vec![])
         );
         let on_at = |at: i64| move |i: i64| if i < at { None } else { wait };
         assert_eq!(
-            drain_check_run_spaced(ten_ms, on_at(30), late_spike, one_each(0..150)),
-            (vec![], vec![(89, RtcEventOveruseDrainCheck { cut: false })])
+            drain_check_run_spaced(ten_ms, on_at(20), late_spike, one_each(0..300)),
+            (
+                vec![],
+                vec![(289, RtcEventOveruseDrainCheck { cut: false })]
+            )
         );
-        assert_eq!(
-            drain_check_run_spaced(ten_ms, on_at(55), late_spike, one_each(0..150)),
-            (libwebrtc_cuts, vec![])
-        );
+        for at in [200, 255] {
+            assert_eq!(
+                drain_check_run_spaced(ten_ms, on_at(at), late_spike, one_each(0..300)),
+                (libwebrtc_cuts.clone(), vec![])
+            );
+        }
         let growing = |i: i64| 2 * i;
         let off_at_31 = |i: i64| if i < 31 { wait } else { None };
         assert_eq!(
