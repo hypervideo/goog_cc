@@ -2056,6 +2056,8 @@ mod test {
     /// libwebrtc. A growing delay waits from packet 22 on and cuts at packet 47
     /// with a wait of 300ms. Turned off at packet 31, the wait ends without an
     /// event, and AIMD cuts from packet 31 on each round trip, as in libwebrtc.
+    /// Changed at packet 30, the running wait takes the new length: 200ms cut
+    /// at packet 39, and 600ms at packet 72.
     #[test]
     fn overuse_drain_check_changes_while_running() {
         let late_spike = |i: i64| match i {
@@ -2085,6 +2087,22 @@ mod test {
             drain_check_run_spaced(ten_ms, off_at_31, growing, one_each(0..100)),
             ((31..100).step_by(5).collect(), vec![])
         );
+        for (changed_ms, first_cut) in [(200, 39), (600, 72)] {
+            let changed_at_30 = |i: i64| {
+                Some(TimeDelta::from_millis(if i < 30 {
+                    300
+                } else {
+                    changed_ms
+                }))
+            };
+            assert_eq!(
+                drain_check_run_spaced(ten_ms, changed_at_30, growing, one_each(0..100)),
+                (
+                    (first_cut..100).step_by(5).collect(),
+                    vec![(first_cut, RtcEventOveruseDrainCheck { cut: true })]
+                )
+            );
+        }
     }
 
     /// A late feedback with a packet sent before the delay rose does not end a
