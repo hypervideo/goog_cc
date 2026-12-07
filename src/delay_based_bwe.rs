@@ -82,7 +82,8 @@ struct FeedbackDelays {
     newest: TimeDelta,
     /// The smallest delay.
     min: TimeDelta,
-    packets: usize,
+    /// The samples that the feedback gave the delay detector.
+    detector_samples: usize,
 }
 
 /// Where the drain check stands in the detector's current overuse.
@@ -164,11 +165,11 @@ pub struct DelayBasedBwe {
 
     overuse_drain_check: OveruseDrainCheckSettings,
     // The delays of each feedback, newest last, kept only with a `max_wait`. The history covers the packets sent in the
-    // last `RECENT_DELAY_WINDOW`, and at least the last `recent_delay_packets`.
+    // last `RECENT_DELAY_WINDOW`, and at least the delay detector's window.
     recent_delays: VecDeque<FeedbackDelays>,
-    // The packets in the delay detector's window. At low packet rates, the detector can report a rise more than
-    // `RECENT_DELAY_WINDOW` after it began, and the history must still reach back before the rise.
-    recent_delay_packets: usize,
+    // The samples in the delay detector's window, one for each send time group. At low packet rates, the detector can
+    // report a rise more than `RECENT_DELAY_WINDOW` after it began, and the history must still reach back before it.
+    detector_window: usize,
     drain_check_state: DrainCheckState,
 }
 
@@ -208,7 +209,7 @@ impl DelayBasedBwe {
             prev_state: BandwidthUsage::Normal,
             overuse_drain_check: field_trials.overuse_drain_check.clone(),
             recent_delays: VecDeque::new(),
-            recent_delay_packets: {
+            detector_window: {
                 let mut settings = field_trials.trendline_estimator_settings.clone();
                 settings.validate();
                 settings.window_size
@@ -251,9 +252,12 @@ impl DelayBasedBwe {
         let mut delayed_feedback: bool = true;
         let mut recovered_from_overuse: bool = false;
         let mut prev_detector_state: BandwidthUsage = self.active_delay_detector_state();
+        let mut detector_samples: usize = 0;
         for packet_feedback in &packet_feedback_vector {
             delayed_feedback = false;
-            self.incoming_packet_feedback(packet_feedback, msg.feedback_time);
+            if self.incoming_packet_feedback(packet_feedback, msg.feedback_time) {
+                detector_samples += 1;
+            }
             if prev_detector_state == BandwidthUsage::Underusing
                 && self.active_delay_detector_state() == BandwidthUsage::Normal
             {
@@ -275,7 +279,7 @@ impl DelayBasedBwe {
             return DelayBasedBweResult::default();
         }
         if self.overuse_drain_check.max_wait.is_some() {
-            self.record_delay(&packet_feedback_vector);
+            self.record_delay(&packet_feedback_vector, detector_samples);
         }
         self.rate_control.set_in_application_limited_region(in_alr);
         self.rate_control
@@ -294,7 +298,7 @@ impl DelayBasedBwe {
     ///
     /// lessismore: it takes audio and video packets alike, also when `separate_audio` gives each its own detector.
     /// Revisit when the drain check runs together with `separate_audio`.
-    fn record_delay(&mut self, packets: &[PacketResult]) {
+    fn record_delay(&mut self, packets: &[PacketResult], detector_samples: usize) {
         // Skip the packets sent before the newest one of earlier feedback, as the delay detectors do. A late feedback
         // with packets from before a delay rise would make the delay look as if it fell back.
         let newest_before = self
@@ -315,16 +319,21 @@ impl DelayBasedBwe {
             newest_send_time,
             newest: delay(newest),
             min: fresh().map(delay).min().expect("a packet is fresh"),
-            packets: fresh().count(),
+            detector_samples,
         });
-        let mut packets: usize = self.recent_delays.iter().map(|delays| delays.packets).sum();
+        let mut samples: usize = self
+            .recent_delays
+            .iter()
+            .map(|delays| delays.detector_samples)
+            .sum();
         while let Some(oldest) = self.recent_delays.front() {
+            // Keep one sample more than the detector's window: a sample compares a group with the one before it.
             if newest_send_time - oldest.newest_send_time <= Self::RECENT_DELAY_WINDOW
-                || packets - oldest.packets < self.recent_delay_packets
+                || samples - oldest.detector_samples <= self.detector_window
             {
                 break;
             }
-            packets -= oldest.packets;
+            samples -= oldest.detector_samples;
             self.recent_delays.pop_front();
         }
     }
@@ -377,7 +386,12 @@ impl DelayBasedBwe {
         self.prev_state
     }
 
-    fn incoming_packet_feedback(&mut self, packet_feedback: &PacketResult, at_time: Timestamp) {
+    /// Returns whether the packet completed a send time group, which gives the delay detector a new sample.
+    fn incoming_packet_feedback(
+        &mut self,
+        packet_feedback: &PacketResult,
+        at_time: Timestamp,
+    ) -> bool {
         // Reset if the stream has timed out.
         if self.last_seen_packet.is_infinite()
             || at_time - self.last_seen_packet > Self::STREAM_TIME_OUT
@@ -457,6 +471,7 @@ impl DelayBasedBwe {
                 calculated_deltas,
             ),
         }
+        calculated_deltas
     }
 
     fn maybe_update_estimate(
@@ -1683,14 +1698,24 @@ mod test {
         );
     }
 
-    /// Feeds packets sent 10ms apart, whose delays come from `delay_ms`, in
-    /// the feedbacks of `feedbacks`, with a start bitrate of 330kbps, a round
+    /// [`drain_check_run_spaced`] with packets sent 10ms apart.
+    fn drain_check_run(
+        max_wait: Option<TimeDelta>,
+        delay_ms: impl Fn(i64) -> i64,
+        feedbacks: impl IntoIterator<Item = Vec<i64>>,
+    ) -> (Vec<i64>, Vec<(i64, RtcEventOveruseDrainCheck)>) {
+        drain_check_run_spaced(TimeDelta::from_millis(10), max_wait, delay_ms, feedbacks)
+    }
+
+    /// Feeds packets sent `spacing` apart, whose delays come from `delay_ms`,
+    /// in the feedbacks of `feedbacks`, with a start bitrate of 330kbps, a round
     /// trip of 50ms, an acknowledged rate that falls from 300kbps by 1kbps per
     /// feedback, so that each cut lowers the estimate, and the drain check's
     /// `max_wait`. A feedback that comes late keeps the time of the feedback
     /// before it. Returns the feedbacks that lowered the estimate, and the
     /// drain check events, each by the index of the feedback's last packet.
-    fn drain_check_run(
+    fn drain_check_run_spaced(
+        spacing: TimeDelta,
         max_wait: Option<TimeDelta>,
         delay_ms: impl Fn(i64) -> i64,
         feedbacks: impl IntoIterator<Item = Vec<i64>>,
@@ -1717,7 +1742,7 @@ mod test {
             let packet_feedbacks = packets
                 .into_iter()
                 .map(|i| {
-                    let send_time = Timestamp::from_seconds(100) + TimeDelta::from_millis(10 * i);
+                    let send_time = Timestamp::from_seconds(100) + spacing * i;
                     let receive_time = send_time + TimeDelta::from_millis(delay_ms(i));
                     feedback_time = feedback_time.max(receive_time);
                     PacketResult {
@@ -1907,24 +1932,37 @@ mod test {
 
     /// At low packet rates, the history reaches back before the rise, though
     /// the detector reports it more than 2s later. Packets go out every 200ms,
-    /// and the delay steps from 0 to a standing 500ms at packet 200, the 11th
-    /// packet. libwebrtc cuts from packet 440 on, where the detector reports
-    /// overuse. The drain check waits from there and cuts at packet 480, after
-    /// which AIMD cuts each round trip.
+    /// and the delay steps from 0 to a standing 500ms at the 11th packet.
+    /// libwebrtc cuts from the 23rd packet on, where the detector reports
+    /// overuse. The drain check waits from there and cuts at the 25th, after
+    /// which AIMD cuts each round trip. The same holds when two packets, 1ms
+    /// apart, go out every 200ms: the detector counts each pair as one sample.
     #[test]
     fn overuse_drain_check_reaches_back_before_a_slow_rise() {
-        let delay_ms = |i: i64| if i < 200 { 0 } else { 500 };
-        let every_200ms = || one_each((0..100).map(|k| 20 * k));
         let wait = Some(TimeDelta::from_millis(300));
+        let ended = |cut| RtcEventOveruseDrainCheck { cut };
+        let delay_ms = |i: i64| if i < 200 { 0 } else { 500 };
+        let singles = || one_each((0..100).map(|k| 20 * k));
         assert_eq!(
-            drain_check_run(None, delay_ms, every_200ms()),
+            drain_check_run(None, delay_ms, singles()),
             ((440..600).step_by(20).collect(), vec![])
         );
         assert_eq!(
-            drain_check_run(wait, delay_ms, every_200ms()),
+            drain_check_run(wait, delay_ms, singles()),
+            ((480..600).step_by(20).collect(), vec![(480, ended(true))])
+        );
+        let ms = TimeDelta::from_millis(1);
+        let delay_ms = |i: i64| if i < 2000 { 0 } else { 500 };
+        let pairs = || (0..100).map(|k| vec![200 * k, 200 * k + 1]);
+        assert_eq!(
+            drain_check_run_spaced(ms, None, delay_ms, pairs()),
+            ((4401..6000).step_by(200).collect(), vec![])
+        );
+        assert_eq!(
+            drain_check_run_spaced(ms, wait, delay_ms, pairs()),
             (
-                (480..600).step_by(20).collect(),
-                vec![(480, RtcEventOveruseDrainCheck { cut: true })]
+                (4801..6000).step_by(200).collect(),
+                vec![(4801, ended(true))]
             )
         );
     }
