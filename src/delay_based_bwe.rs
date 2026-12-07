@@ -52,6 +52,11 @@ impl Default for BweSeparateAudioPacketsSettings {
 /// The wait starts once the delay is more than `tolerance` above where it was before the rise. Until then the estimate
 /// holds too, since a rise within the tolerance counts as no queue. So after a slow rise, the cut can come later than
 /// `max_wait` after the detector first reported overuse. While the estimate holds, it takes no probe result either.
+///
+/// lessismore: the check reads the delay of every packet alike. A packet that overtakes a queue, such as audio with a
+/// higher Wi-Fi priority than queued video, reads as a fallen delay. It can end a wait without a cut, and the history
+/// skips the packets behind it until later send times pass it, so the cut comes later, by up to about the overtake and
+/// `max_wait`. Revisit when audio and video take separate queues on the paths we see.
 #[derive(Clone, Debug)]
 pub struct OveruseDrainCheckSettings {
     /// How long an overuse may wait for the delay to fall back. `None` drops the estimate at once, as libwebrtc does.
@@ -367,7 +372,8 @@ impl DelayBasedBwe {
     /// Not in libwebrtc: sets [`OveruseDrainCheckSettings::max_wait`] on a running estimator. A running wait takes the
     /// new length. `None` ends a running wait without a cut or an event and drops the delay history, so the estimator
     /// acts as libwebrtc from then on. Turned on, the history starts with the next feedback. Until it reaches back as
-    /// far as if the check had run all along, which takes at least 2s, an overuse acts as libwebrtc until it ends.
+    /// far as if the check had run all along, which takes at least 2s unless a stream timeout restarts it with the
+    /// delay detector first, an overuse acts as libwebrtc until it ends.
     pub fn set_overuse_drain_check_max_wait(&mut self, max_wait: Option<TimeDelta>) {
         if self.overuse_drain_check.max_wait.is_none() && max_wait.is_some() {
             self.history_complete = false;
@@ -2061,7 +2067,10 @@ mod test {
     /// overuse acts as in libwebrtc. A growing delay waits from packet 22 on
     /// and cuts at packet 47 with a wait of 300ms. Turned off at packet 31,
     /// the wait ends without an event, and AIMD cuts from packet 31 on each
-    /// round trip, as in libwebrtc.
+    /// round trip, as in libwebrtc. Turned on at packet 10 and followed by a
+    /// pause of 2.8s, the stream timeout restarts the history with the
+    /// detector, so a growing delay after the pause waits and cuts at packet
+    /// 347, as when the check runs from the start.
     /// Changed at packet 30, the running wait takes the new length: 200ms cut
     /// at packet 39, and 600ms at packet 72.
     #[test]
@@ -2097,6 +2106,15 @@ mod test {
         assert_eq!(
             drain_check_run_spaced(ten_ms, off_at_31, growing, one_each(0..100)),
             ((31..100).step_by(5).collect(), vec![])
+        );
+        let paused = one_each((0..20).chain(300..400));
+        let growing_after_pause = |i: i64| if i < 300 { 0 } else { 2 * (i - 300) };
+        assert_eq!(
+            drain_check_run_spaced(ten_ms, on_at(10), growing_after_pause, paused),
+            (
+                (347..400).step_by(5).collect(),
+                vec![(347, RtcEventOveruseDrainCheck { cut: true })]
+            )
         );
         for (changed_ms, first_cut) in [(200, 39), (600, 72)] {
             let changed_at_30 = |i: i64| {
