@@ -53,12 +53,12 @@ impl Default for BweSeparateAudioPacketsSettings {
 /// holds too, since a rise within the tolerance counts as no queue. So after a slow rise, the cut can come later than
 /// `max_wait` after the detector first reported overuse. While the estimate holds, it takes no probe result either.
 ///
-/// lessismore: the check reads the delay of every packet alike, so it assumes that all packets wait in the same
-/// queues. A packet that overtakes the queue, such as audio with a higher Wi-Fi priority than queued video, reads as a
-/// fallen delay and can end a wait without a cut. One such packet delays the cut by up to about `max_wait`, but traffic
-/// that keeps overtaking can keep the estimate from dropping for as long as the overload lasts. hyper.video sends audio
-/// and video in one flow without priority marks. Revisit when some of the packets get a priority mark or a path of
-/// their own.
+/// lessismore: the check reads the delay of every packet alike, so it assumes that all packets wait in the same queues.
+/// A packet that overtakes the queue, such as audio with a higher Wi-Fi priority than queued video, reads as a fallen
+/// delay and can end a wait without a cut. Even one such packet can delay the cut by more than `max_wait`, the further
+/// ahead it was sent, the more. Traffic that keeps overtaking can keep the estimate from dropping for as long as the
+/// overload lasts. hyper.video sends audio and video in one flow without priority marks. Revisit when some of the
+/// packets get a priority mark or a path of their own.
 #[derive(Clone, Debug)]
 pub struct OveruseDrainCheckSettings {
     /// How long an overuse may wait for the delay to fall back. `None` drops the estimate at once, as libwebrtc does.
