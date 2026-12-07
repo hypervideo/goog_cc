@@ -347,6 +347,8 @@ impl DelayBasedBwe {
             self.audio_delay_detector =
                 TrendlineEstimator::new(self.trendline_estimator_settings.clone());
             self.active_delay_detector_type = DelayDetector::Video;
+            // Not in libwebrtc: a wait from before the timeout has nothing to do with the delay after it.
+            self.drain_check_state = DrainCheckState::Idle;
         }
         self.last_seen_packet = at_time;
 
@@ -1764,6 +1766,17 @@ mod test {
                 vec![(48, RtcEventOveruseDrainCheck { cut: true })]
             )
         );
+    }
+
+    /// A stream timeout ends a wait without an event, as it resets the delay
+    /// detectors. A growing delay that waits from packet 22 on, then a pause of
+    /// 2.7s and a delay of 15ms, cuts nothing.
+    #[test]
+    fn overuse_drain_check_ends_on_stream_timeout() {
+        let paused = (0..31).chain(300..320);
+        let wait = Some(TimeDelta::from_millis(300));
+        let delay_ms = |i: i64| if i <= 30 { 2 * i } else { 15 };
+        assert_eq!(drain_check_run(wait, delay_ms, paused), (None, vec![]));
     }
 
     /// The delay detectors keep the configured trendline settings when the
