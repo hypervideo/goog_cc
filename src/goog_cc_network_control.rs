@@ -930,7 +930,13 @@ fn get_bandwidth_limited_cause(
 mod test {
     use test_trace::test;
 
-    use crate::api::{rtc_event_log::test::RecordingRtcEventLog, transport::PacketResult};
+    use crate::{
+        api::{
+            rtc_event_log::{test::RecordingRtcEventLog, RtcEventOveruseDrainCheck},
+            transport::PacketResult,
+        },
+        OveruseDrainCheckSettings,
+    };
 
     use super::*;
 
@@ -2332,12 +2338,14 @@ mod test {
         assert!(target_bitrate.unwrap() <= link_capacity_upper);
     }
 
-    /// A controller that logs to `event_log`, with the constraints of
-    /// [`create_controller`].
+    /// A controller with `field_trials` that logs to `event_log`, with the
+    /// constraints of [`create_controller`].
     fn create_controller_with_event_log(
+        field_trials: FieldTrials,
         event_log: Arc<RecordingRtcEventLog>,
     ) -> GoogCcNetworkController {
         let config = NetworkControllerConfig {
+            field_trials,
             event_log,
             constraints: TargetRateConstraints {
                 at_time: Timestamp::zero(),
@@ -2356,7 +2364,8 @@ mod test {
     #[test]
     fn logs_remote_estimate_with_new_update_time() {
         let event_log = Arc::new(RecordingRtcEventLog::default());
-        let mut controller = create_controller_with_event_log(event_log.clone());
+        let mut controller =
+            create_controller_with_event_log(FieldTrials::default(), event_log.clone());
         let estimate = NetworkStateEstimate {
             update_time: Timestamp::from_seconds(1),
             link_capacity_lower: DataRate::from_kilobits_per_sec(50),
@@ -2430,7 +2439,8 @@ mod test {
     #[test]
     fn components_log_to_config_event_log() {
         let event_log = Arc::new(RecordingRtcEventLog::default());
-        let mut controller = create_controller_with_event_log(event_log.clone());
+        let mut controller =
+            create_controller_with_event_log(FieldTrials::default(), event_log.clone());
         let mut current_time = Timestamp::from_millis(123);
         controller.on_network_availability(NetworkAvailability {
             at_time: current_time,
@@ -2473,5 +2483,92 @@ mod test {
             logged_kinds(&event_log.take()),
             ["delay_based", "loss_based", "probe_result_success"]
         );
+    }
+    /// The drain check's wait that a running controller gets holds across a
+    /// route change, which creates the delay-based estimate anew.
+    ///
+    /// After the route change at 300kbps, the sender sends 400 bytes every
+    /// 10ms. From the 200th packet on, the delay rises by 2ms per packet for
+    /// 300ms and then drains, and libwebrtc cuts the delay-based estimate. With
+    /// a wait of 300ms, set before the route change, the spike drains without
+    /// a cut. A wait that the field trials configure and the setter turns off
+    /// acts as libwebrtc.
+    #[test]
+    fn overuse_drain_check_max_wait_holds_across_route_change() {
+        let spike_events = |configured: Option<TimeDelta>, set: Option<TimeDelta>| {
+            let event_log = Arc::new(RecordingRtcEventLog::default());
+            let field_trials = FieldTrials {
+                overuse_drain_check: OveruseDrainCheckSettings {
+                    max_wait: configured,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut controller = create_controller_with_event_log(field_trials, event_log.clone());
+            let mut current_time = Timestamp::from_millis(123);
+            controller.on_network_availability(NetworkAvailability {
+                at_time: current_time,
+                network_available: true,
+            });
+            controller.set_overuse_drain_check_max_wait(set);
+            controller.on_network_route_change(create_route_change(
+                current_time,
+                Some(DataRate::from_kilobits_per_sec(300)),
+                None,
+                None,
+            ));
+            event_log.take();
+            for i in 0..350 {
+                let delay_ms = match i {
+                    ..200 => 0,
+                    200..=230 => 2 * (i - 200),
+                    _ => (60 - 6 * (i - 230)).max(0),
+                };
+                let packet = create_packet_result(
+                    current_time + TimeDelta::from_millis(delay_ms),
+                    current_time,
+                    400,
+                    PacedPacketInfo::default(),
+                );
+                controller.on_sent_packet(packet.sent_packet);
+                controller.on_transport_packets_feedback(TransportPacketsFeedback {
+                    feedback_time: packet.receive_time,
+                    packet_feedbacks: vec![packet],
+                    ..Default::default()
+                });
+                current_time += TimeDelta::from_millis(10);
+            }
+            event_log.take()
+        };
+        let cuts = |events: &[RtcEvent]| {
+            let bitrates: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    RtcEvent::BweUpdateDelayBased(update) => Some(update.bitrate_bps),
+                    _ => None,
+                })
+                .collect();
+            bitrates.windows(2).filter(|pair| pair[1] < pair[0]).count()
+        };
+        let drain_checks = |events: &[RtcEvent]| -> Vec<RtcEventOveruseDrainCheck> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    RtcEvent::OveruseDrainCheck(drain_check) => Some(*drain_check),
+                    _ => None,
+                })
+                .collect()
+        };
+        let wait = Some(TimeDelta::from_millis(300));
+        let libwebrtc = spike_events(None, None);
+        assert!(cuts(&libwebrtc) > 0);
+        assert_eq!(drain_checks(&libwebrtc), []);
+        let set_on = spike_events(None, wait);
+        assert_eq!(cuts(&set_on), 0);
+        assert_eq!(
+            drain_checks(&set_on),
+            [RtcEventOveruseDrainCheck { cut: false }]
+        );
+        assert_eq!(spike_events(wait, None), libwebrtc);
     }
 }
