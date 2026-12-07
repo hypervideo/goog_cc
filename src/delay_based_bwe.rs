@@ -532,6 +532,10 @@ impl DelayBasedBwe {
         {
             let bitrate: DataRate = if result.updated {
                 result.target_bitrate
+            } else if usage.is_none() {
+                // Not in libwebrtc: the drain check holds the estimate, which no event may have logged yet, as when
+                // the first feedback already overuses.
+                self.rate_control.latest_estimate()
             } else {
                 self.prev_bitrate
             };
@@ -1964,6 +1968,49 @@ mod test {
                 (4801..6000).step_by(200).collect(),
                 vec![(4801, ended(true))]
             )
+        );
+    }
+
+    /// While the drain check holds, the delay-based update logs the held
+    /// estimate, also when the first feedback already overuses and no event
+    /// has logged the estimate before. One feedback holds 30 packets of
+    /// [`growing_delay_feedback`], whose delay makes the detector overuse from
+    /// packet 22 on. libwebrtc cuts the start bitrate of 330kbps to 250kbps.
+    /// With a wait, the estimate stays at 330kbps.
+    #[test]
+    fn overuse_drain_check_logs_the_held_estimate() {
+        let delay_based_events = |max_wait| {
+            let event_log = Arc::new(RecordingRtcEventLog::default());
+            let mut bwe = DelayBasedBwe::new(
+                &FieldTrials {
+                    overuse_drain_check: OveruseDrainCheckSettings {
+                        max_wait,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                event_log.clone(),
+            );
+            bwe.set_start_bitrate(DataRate::from_kilobits_per_sec(330));
+            let packet_feedbacks: Vec<_> = (0..30)
+                .flat_map(|i| growing_delay_feedback(i).packet_feedbacks)
+                .collect();
+            let feedback = TransportPacketsFeedback {
+                feedback_time: packet_feedbacks.last().unwrap().receive_time,
+                packet_feedbacks,
+                ..Default::default()
+            };
+            let acked = Some(DataRate::from_kilobits_per_sec(300));
+            bwe.incoming_packet_feedback_vector(&feedback, acked, None, None, false);
+            event_log.take()
+        };
+        assert_eq!(
+            delay_based_events(None),
+            [delay_based(250_000, BandwidthUsage::Overusing)]
+        );
+        assert_eq!(
+            delay_based_events(Some(TimeDelta::from_millis(300))),
+            [delay_based(330_000, BandwidthUsage::Overusing)]
         );
     }
 
