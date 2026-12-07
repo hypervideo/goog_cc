@@ -236,6 +236,13 @@ impl DelayBasedBwe {
                 recovered_from_overuse = true;
             }
             prev_detector_state = self.active_delay_detector_state();
+            // Not in libwebrtc: the overuse that the drain check cut ends here, also if another one starts later in
+            // this feedback.
+            if prev_detector_state != BandwidthUsage::Overusing {
+                if let DrainCheckState::Cut = self.drain_check_state {
+                    self.drain_check_state = DrainCheckState::Idle;
+                }
+            }
         }
 
         if delayed_feedback {
@@ -523,9 +530,8 @@ impl DelayBasedBwe {
         let tolerance = self.overuse_drain_check.tolerance;
         let pending = match self.drain_check_state {
             DrainCheckState::Waiting(pending) => pending,
-            DrainCheckState::Cut if usage == BandwidthUsage::Overusing => return Some(usage),
-            DrainCheckState::Idle | DrainCheckState::Cut => {
-                self.drain_check_state = DrainCheckState::Idle;
+            DrainCheckState::Cut => return Some(usage),
+            DrainCheckState::Idle => {
                 if usage != BandwidthUsage::Overusing {
                     return Some(usage);
                 }
@@ -1641,18 +1647,18 @@ mod test {
         );
     }
 
-    /// Feeds packets sent 10ms apart, one per feedback in the order of
-    /// `packets`, whose delays come from `delay_ms`, with a start bitrate of
-    /// 500kbps, a round trip of 50ms, an acknowledged rate of 300kbps and the
-    /// drain check's `max_wait`. A feedback that comes late keeps the time of
-    /// the feedback before it. Returns the index of the first packet whose
-    /// feedback lowered the estimate, and the drain check events that each
-    /// packet logged, by its index.
+    /// Feeds packets sent 10ms apart, whose delays come from `delay_ms`, in
+    /// the feedbacks of `feedbacks`, with a start bitrate of 330kbps, a round
+    /// trip of 50ms, an acknowledged rate that falls from 300kbps by 1kbps per
+    /// feedback, so that each cut lowers the estimate, and the drain check's
+    /// `max_wait`. A feedback that comes late keeps the time of the feedback
+    /// before it. Returns the feedbacks that lowered the estimate, and the
+    /// drain check events, each by the index of the feedback's last packet.
     fn drain_check_run(
         max_wait: Option<TimeDelta>,
         delay_ms: impl Fn(i64) -> i64,
-        packets: impl IntoIterator<Item = i64>,
-    ) -> (Option<i64>, Vec<(i64, RtcEventOveruseDrainCheck)>) {
+        feedbacks: impl IntoIterator<Item = Vec<i64>>,
+    ) -> (Vec<i64>, Vec<(i64, RtcEventOveruseDrainCheck)>) {
         let event_log = Arc::new(RecordingRtcEventLog::default());
         let mut bwe = DelayBasedBwe::new(
             &FieldTrials {
@@ -1664,58 +1670,75 @@ mod test {
             },
             event_log.clone(),
         );
-        let start = DataRate::from_kilobits_per_sec(500);
-        bwe.set_start_bitrate(start);
+        let mut estimate = DataRate::from_kilobits_per_sec(330);
+        bwe.set_start_bitrate(estimate);
         bwe.on_rtt_update(TimeDelta::from_millis(50));
-        let mut first_cut = None;
+        let mut cuts = Vec::new();
         let mut drain_checks = Vec::new();
         let mut feedback_time = Timestamp::from_seconds(100);
-        for i in packets {
-            let send_time = Timestamp::from_seconds(100) + TimeDelta::from_millis(10 * i);
-            let receive_time = send_time + TimeDelta::from_millis(delay_ms(i));
-            feedback_time = feedback_time.max(receive_time);
+        for (n, packets) in feedbacks.into_iter().enumerate() {
+            let last = *packets.last().expect("a feedback holds a packet");
+            let packet_feedbacks = packets
+                .into_iter()
+                .map(|i| {
+                    let send_time = Timestamp::from_seconds(100) + TimeDelta::from_millis(10 * i);
+                    let receive_time = send_time + TimeDelta::from_millis(delay_ms(i));
+                    feedback_time = feedback_time.max(receive_time);
+                    PacketResult {
+                        sent_packet: SentPacket {
+                            send_time,
+                            size: DataSize::from_bytes(MTU as _),
+                            sequence_number: i,
+                            ..Default::default()
+                        },
+                        receive_time,
+                        ..Default::default()
+                    }
+                })
+                .collect();
             let feedback = TransportPacketsFeedback {
                 feedback_time,
-                packet_feedbacks: vec![PacketResult {
-                    sent_packet: SentPacket {
-                        send_time,
-                        size: DataSize::from_bytes(MTU as _),
-                        sequence_number: i,
-                        ..Default::default()
-                    },
-                    receive_time,
-                    ..Default::default()
-                }],
+                packet_feedbacks,
                 ..Default::default()
             };
-            let acked = Some(DataRate::from_kilobits_per_sec(300));
+            let acked = Some(DataRate::from_kilobits_per_sec(300 - n as i64));
             let result = bwe.incoming_packet_feedback_vector(&feedback, acked, None, None, false);
-            if result.updated && result.target_bitrate < start && first_cut.is_none() {
-                first_cut = Some(i);
+            if result.updated {
+                if result.target_bitrate < estimate {
+                    cuts.push(last);
+                }
+                estimate = result.target_bitrate;
             }
             for event in event_log.take() {
                 if let RtcEvent::OveruseDrainCheck(drain_check) = event {
-                    drain_checks.push((i, drain_check));
+                    drain_checks.push((last, drain_check));
                 }
             }
         }
-        (first_cut, drain_checks)
+        (cuts, drain_checks)
+    }
+
+    /// One feedback for each of `packets`, in their order.
+    fn one_each(packets: impl IntoIterator<Item = i64>) -> impl Iterator<Item = Vec<i64>> {
+        packets.into_iter().map(|i| vec![i])
     }
 
     /// With the drain check, an overuse waits for the delay to fall back.
     ///
-    /// A rise of 2ms per packet that drains from packet 30 on leaves the
-    /// estimate alone. The detector reports overuse at packet 22, and libwebrtc
-    /// cuts at packet 26, a round trip after the estimate last rose. The wait logs that it ended without a cut when the
-    /// delay falls back at packet 39, once, though the detector reports
-    /// overuse a few packets longer.
+    /// The estimate climbs from 330kbps until a rise of 2ms per packet makes
+    /// the detector report overuse at packet 22. libwebrtc cuts at packet 26,
+    /// a round trip after AIMD's last increase, and again while the overuse
+    /// lasts. With a wait of 300ms, a rise that drains from packet 30 on gets
+    /// no cut. The wait logs that it ended without a cut when the delay falls
+    /// back at packet 39, once, though the detector reports overuse a few
+    /// packets longer.
     ///
     /// A rise that goes on cuts at packet 47, the first feedback 300ms after
-    /// packet 22's. After the cut, the rest of the overuse starts no new wait,
-    /// also when the queue drains from packet 50 on. A queue that stops growing
-    /// at packet 22 cuts at packet 52, 300ms later at its slower feedback pace,
-    /// though the detector calmed down at packet 40. Each logs one wait that
-    /// ended with a cut.
+    /// packet 22's. The rest of the overuse starts no new wait: AIMD cuts again
+    /// each round trip, as in libwebrtc, also when the queue drains from
+    /// packet 50 on. A queue that stops growing at packet 22 cuts at packet 52,
+    /// 300ms later at its slower feedback pace, though the detector calmed
+    /// down at packet 40. Each logs one wait that ended with a cut.
     #[test]
     fn overuse_drain_check_cuts_only_a_delay_that_stays() {
         let spike = |i: i64| {
@@ -1736,36 +1759,70 @@ mod test {
         };
         let wait = Some(TimeDelta::from_millis(300));
         let ended = |cut| RtcEventOveruseDrainCheck { cut };
-        assert_eq!(drain_check_run(None, spike, 0..100), (Some(26), vec![]));
         assert_eq!(
-            drain_check_run(wait, spike, 0..100),
-            (None, vec![(39, ended(false))])
+            drain_check_run(None, spike, one_each(0..100)),
+            (vec![26, 31, 42], vec![])
         );
-        for queue in [growing, drained_after_cut] {
-            assert_eq!(
-                drain_check_run(wait, queue, 0..100),
-                (Some(47), vec![(47, ended(true))])
-            );
-        }
         assert_eq!(
-            drain_check_run(wait, standing, 0..100),
-            (Some(52), vec![(52, ended(true))])
+            drain_check_run(wait, spike, one_each(0..100)),
+            (vec![], vec![(39, ended(false))])
+        );
+        assert_eq!(
+            drain_check_run(wait, growing, one_each(0..100)),
+            ((47..100).step_by(5).collect(), vec![(47, ended(true))])
+        );
+        assert_eq!(
+            drain_check_run(wait, drained_after_cut, one_each(0..100)),
+            (vec![47, 53, 63], vec![(47, ended(true))])
+        );
+        assert_eq!(
+            drain_check_run(wait, standing, one_each(0..100)),
+            (vec![52], vec![(52, ended(true))])
+        );
+    }
+
+    /// An overuse that starts after the one that the drain check cut waits
+    /// again, also when both meet in one feedback. A growing delay cuts at
+    /// packet 47 and stays at 94ms from packet 48 on, until the detector calms
+    /// down at packet 62. In the same feedback, packets 63 to 72 rise by 20ms
+    /// each, and the new overuse waits until packet 82.
+    #[test]
+    fn overuse_drain_check_waits_for_an_overuse_that_starts_within_a_feedback() {
+        let delay_ms = |i: i64| match i {
+            ..=47 => 2 * i,
+            48..=62 => 94,
+            _ => 94 + 20 * (i - 62),
+        };
+        let feedbacks = one_each(0..62)
+            .chain([(62..73).collect()])
+            .chain(one_each(73..100));
+        let wait = Some(TimeDelta::from_millis(300));
+        let ended = |cut| RtcEventOveruseDrainCheck { cut };
+        assert_eq!(
+            drain_check_run(wait, delay_ms, feedbacks),
+            (
+                [47, 52, 57]
+                    .into_iter()
+                    .chain((82..100).step_by(2))
+                    .collect(),
+                vec![(47, ended(true)), (82, ended(true))]
+            )
         );
     }
 
     /// A late feedback with a packet sent before the delay rose does not end a
     /// wait. When packet 5, with a delay of 10ms, comes after packet 30, the
-    /// growing delay of 2ms per packet still cuts once, at packet 48. If its
+    /// growing delay of 2ms per packet still cuts first at packet 48. If its
     /// low delay counted, packet 5 would end the wait without a cut, and the
-    /// cut would come only at packet 56.
+    /// first cut would come only at packet 56.
     #[test]
     fn overuse_drain_check_skips_late_packets() {
         let late = (0..5).chain(6..31).chain([5]).chain(31..100);
         let wait = Some(TimeDelta::from_millis(300));
         assert_eq!(
-            drain_check_run(wait, |i| 2 * i, late),
+            drain_check_run(wait, |i| 2 * i, one_each(late)),
             (
-                Some(48),
+                (48..100).step_by(5).collect(),
                 vec![(48, RtcEventOveruseDrainCheck { cut: true })]
             )
         );
@@ -1779,7 +1836,10 @@ mod test {
         let paused = (0..31).chain(300..320);
         let wait = Some(TimeDelta::from_millis(300));
         let delay_ms = |i: i64| if i <= 30 { 2 * i } else { 15 };
-        assert_eq!(drain_check_run(wait, delay_ms, paused), (None, vec![]));
+        assert_eq!(
+            drain_check_run(wait, delay_ms, one_each(paused)),
+            (vec![], vec![])
+        );
     }
 
     /// The delay detectors keep the configured trendline settings when the
