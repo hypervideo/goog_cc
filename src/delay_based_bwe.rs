@@ -78,6 +78,7 @@ struct FeedbackDelays {
     newest: TimeDelta,
     /// The smallest delay.
     min: TimeDelta,
+    packets: usize,
 }
 
 /// Where the drain check stands in the detector's current overuse.
@@ -99,8 +100,7 @@ struct PendingOveruse {
     /// The newest send time of the feedback that started the wait. Its earlier packets can be from before the rise, so
     /// only later feedback can show that the delay fell back.
     newest_send_time: Timestamp,
-    /// The smallest one-way delay of the packets sent in the [`DelayBasedBwe::RECENT_DELAY_WINDOW`] before the
-    /// overuse.
+    /// The smallest one-way delay in the history before the overuse.
     delay_before: TimeDelta,
 }
 
@@ -159,9 +159,12 @@ pub struct DelayBasedBwe {
     prev_state: BandwidthUsage,
 
     overuse_drain_check: OveruseDrainCheckSettings,
-    // The delays of each feedback whose packets were sent in the last `RECENT_DELAY_WINDOW`, newest last. Kept only
-    // with a `max_wait`.
+    // The delays of each feedback, newest last, kept only with a `max_wait`. The history covers the packets sent in the
+    // last `RECENT_DELAY_WINDOW`, and at least the last `recent_delay_packets`.
     recent_delays: VecDeque<FeedbackDelays>,
+    // The packets in the delay detector's window. At low packet rates, the detector can report a rise more than
+    // `RECENT_DELAY_WINDOW` after it began, and the history must still reach back before the rise.
+    recent_delay_packets: usize,
     drain_check_state: DrainCheckState,
 }
 
@@ -201,6 +204,11 @@ impl DelayBasedBwe {
             prev_state: BandwidthUsage::Normal,
             overuse_drain_check: field_trials.overuse_drain_check.clone(),
             recent_delays: VecDeque::new(),
+            recent_delay_packets: {
+                let mut settings = field_trials.trendline_estimator_settings.clone();
+                settings.validate();
+                settings.window_size
+            },
             drain_check_state: DrainCheckState::Idle,
 
             // Note: Not initialized in C++ but this avoids needing an Option
@@ -303,10 +311,16 @@ impl DelayBasedBwe {
             newest_send_time,
             newest: delay(newest),
             min: fresh().map(delay).min().expect("a packet is fresh"),
+            packets: fresh().count(),
         });
-        while self.recent_delays.front().is_some_and(|delays| {
-            newest_send_time - delays.newest_send_time > Self::RECENT_DELAY_WINDOW
-        }) {
+        let mut packets: usize = self.recent_delays.iter().map(|delays| delays.packets).sum();
+        while let Some(oldest) = self.recent_delays.front() {
+            if newest_send_time - oldest.newest_send_time <= Self::RECENT_DELAY_WINDOW
+                || packets - oldest.packets < self.recent_delay_packets
+            {
+                break;
+            }
+            packets -= oldest.packets;
             self.recent_delays.pop_front();
         }
     }
@@ -1884,6 +1898,30 @@ mod test {
         assert_eq!(
             drain_check_run(wait, delay_ms, sixteen_each(0..100)),
             (vec![79], vec![(47, ended(false)), (79, ended(true))])
+        );
+    }
+
+    /// At low packet rates, the history reaches back before the rise, though
+    /// the detector reports it more than 2s later. Packets go out every 200ms,
+    /// and the delay steps from 0 to a standing 500ms at packet 200, the 11th
+    /// packet. libwebrtc cuts from packet 440 on, where the detector reports
+    /// overuse. The drain check waits from there and cuts at packet 480, after
+    /// which AIMD cuts each round trip.
+    #[test]
+    fn overuse_drain_check_reaches_back_before_a_slow_rise() {
+        let delay_ms = |i: i64| if i < 200 { 0 } else { 500 };
+        let every_200ms = || one_each((0..100).map(|k| 20 * k));
+        let wait = Some(TimeDelta::from_millis(300));
+        assert_eq!(
+            drain_check_run(None, delay_ms, every_200ms()),
+            ((440..600).step_by(20).collect(), vec![])
+        );
+        assert_eq!(
+            drain_check_run(wait, delay_ms, every_200ms()),
+            (
+                (480..600).step_by(20).collect(),
+                vec![(480, RtcEventOveruseDrainCheck { cut: true })]
+            )
         );
     }
 
