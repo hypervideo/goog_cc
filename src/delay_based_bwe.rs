@@ -48,6 +48,10 @@ impl Default for BweSeparateAudioPacketsSettings {
 /// link that holds packets back for a moment, or another flow's burst, drains by itself. So when the delay detector
 /// reports overuse, the estimate holds for up to `max_wait` to see whether the delay falls back to where it was
 /// before the rise. It drops only if the delay does not fall back.
+///
+/// The wait starts once the delay is more than `tolerance` above where it was before the rise. Until then the estimate
+/// holds too, since a rise within the tolerance counts as no queue. So after a slow rise, the cut can come later than
+/// `max_wait` after the detector first reported overuse.
 #[derive(Clone, Debug)]
 pub struct OveruseDrainCheckSettings {
     /// How long an overuse may wait for the delay to fall back. `None` drops the estimate at once, as libwebrtc does.

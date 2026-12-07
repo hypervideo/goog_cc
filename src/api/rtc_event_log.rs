@@ -78,6 +78,9 @@ pub enum RtcEvent {
 /// Not in libwebrtc: an overuse that waited for the delay to fall back ended,
 /// with a cut of the delay-based estimate or without one (see
 /// [`OveruseDrainCheckSettings`](crate::OveruseDrainCheckSettings)).
+///
+/// A wait that a stream timeout ends, after 2s without feedback, logs no
+/// event, as the timeout resets the delay detectors too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtcEventOveruseDrainCheck {
     /// Whether the delay stayed high until the wait was over, so the drain
