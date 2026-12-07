@@ -202,7 +202,8 @@ impl GoogCcNetworkController {
     /// A running wait takes the new length. `None` ends a running wait without a cut or an event and drops the delay
     /// history, so the controller acts as libwebrtc from the next feedback on. Turned on, the history starts with the
     /// next feedback, and the controller acts as libwebrtc until the history reaches back as far as the delay
-    /// detector's window. The setting holds across route changes.
+    /// detector's window. An overuse that starts before then acts as libwebrtc until it ends. The setting holds across
+    /// route changes.
     ///
     /// [`OveruseDrainCheckSettings::max_wait`]: crate::OveruseDrainCheckSettings::max_wait
     pub fn set_overuse_drain_check_max_wait(&mut self, max_wait: Option<TimeDelta>) {
