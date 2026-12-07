@@ -2485,6 +2485,7 @@ mod test {
             ["delay_based", "loss_based", "probe_result_success"]
         );
     }
+
     /// The drain check's wait that a running controller gets holds across a
     /// route change, which creates the delay-based estimate anew.
     ///
@@ -2493,7 +2494,7 @@ mod test {
     /// 300ms and then drains, and libwebrtc cuts the delay-based estimate. With
     /// a wait of 300ms, set before the route change, the spike drains without
     /// a cut. A wait that the field trials configure and the setter turns off
-    /// acts as libwebrtc.
+    /// logs the same events after the route change as libwebrtc.
     #[test]
     fn overuse_drain_check_max_wait_holds_across_route_change() {
         let spike_events = |configured: Option<TimeDelta>, set: Option<TimeDelta>| {

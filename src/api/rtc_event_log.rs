@@ -79,8 +79,10 @@ pub enum RtcEvent {
 /// with a cut of the delay-based estimate or without one (see
 /// [`OveruseDrainCheckSettings`](crate::OveruseDrainCheckSettings)).
 ///
-/// A wait that a stream timeout ends, after 2s without feedback, logs no
-/// event, as the timeout resets the delay detectors too.
+/// A wait logs no event when something other than the delay ends it: a
+/// stream timeout after 2s without feedback, which resets the delay
+/// detectors too, turning the check off, or a route change, which creates
+/// the delay-based estimate anew.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtcEventOveruseDrainCheck {
     /// Whether the delay stayed high until the wait was over, so the drain

@@ -51,7 +51,7 @@ impl Default for BweSeparateAudioPacketsSettings {
 ///
 /// The wait starts once the delay is more than `tolerance` above where it was before the rise. Until then the estimate
 /// holds too, since a rise within the tolerance counts as no queue. So after a slow rise, the cut can come later than
-/// `max_wait` after the detector first reported overuse.
+/// `max_wait` after the detector first reported overuse. While the estimate holds, it takes no probe result either.
 #[derive(Clone, Debug)]
 pub struct OveruseDrainCheckSettings {
     /// How long an overuse may wait for the delay to fall back. `None` drops the estimate at once, as libwebrtc does.
@@ -589,7 +589,7 @@ impl DelayBasedBwe {
         let Some(max_wait) = self.overuse_drain_check.max_wait else {
             return Some(usage);
         };
-        // The history is empty only after packets without a finite send time.
+        // `record_delay` ran on this feedback, so the history is not empty.
         let Some(&latest) = self.recent_delays.back() else {
             return Some(usage);
         };
