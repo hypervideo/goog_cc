@@ -53,10 +53,12 @@ impl Default for BweSeparateAudioPacketsSettings {
 /// holds too, since a rise within the tolerance counts as no queue. So after a slow rise, the cut can come later than
 /// `max_wait` after the detector first reported overuse. While the estimate holds, it takes no probe result either.
 ///
-/// lessismore: the check reads the delay of every packet alike. A packet that overtakes a queue, such as audio with a
-/// higher Wi-Fi priority than queued video, reads as a fallen delay. It can end a wait without a cut, and the history
-/// skips the packets behind it until later send times pass it, so the cut comes later, by up to about the overtake and
-/// `max_wait`. Revisit when audio and video take separate queues on the paths we see.
+/// lessismore: the check reads the delay of every packet alike, so it assumes that all packets wait in the same
+/// queues. A packet that overtakes the queue, such as audio with a higher Wi-Fi priority than queued video, reads as a
+/// fallen delay and can end a wait without a cut. One such packet delays the cut by up to about `max_wait`, but traffic
+/// that keeps overtaking can keep the estimate from dropping for as long as the overload lasts. hyper.video sends audio
+/// and video in one flow without priority marks. Revisit when some of the packets get a priority mark or a path of
+/// their own.
 #[derive(Clone, Debug)]
 pub struct OveruseDrainCheckSettings {
     /// How long an overuse may wait for the delay to fall back. `None` drops the estimate at once, as libwebrtc does.
@@ -337,8 +339,8 @@ impl DelayBasedBwe {
             .map(|delays| delays.detector_samples)
             .sum();
         while let Some(oldest) = self.recent_delays.front() {
-            // The detector's oldest sample compares a group with the one before it, and the feedback that holds the first
-            // packet of that earlier group gets the sample before it. So keep two samples more than the window.
+            // The detector's oldest sample compares a group with the one before it, and the feedback that holds the
+            // first packet of that earlier group gets the sample before it. So keep two samples more than the window.
             if newest_send_time - oldest.newest_send_time <= Self::RECENT_DELAY_WINDOW
                 || samples - oldest.detector_samples < self.detector_window + 2
             {
@@ -432,8 +434,8 @@ impl DelayBasedBwe {
             self.audio_delay_detector =
                 TrendlineEstimator::new(self.trendline_estimator_settings.clone());
             self.active_delay_detector_type = DelayDetector::Video;
-            // Not in libwebrtc: a wait and delays from before the timeout have nothing to do with the delay after it, and
-            // the history restarts with the detector.
+            // Not in libwebrtc: a wait and delays from before the timeout have nothing to do with the delay after it,
+            // and the history restarts with the detector.
             self.drain_check_state = DrainCheckState::Idle;
             self.recent_delays.clear();
             self.history_complete = true;
@@ -648,8 +650,8 @@ impl DelayBasedBwe {
         }
         if !self.history_complete {
             // The check was turned on while the detector ran, and the history may hold no delay from before the rise,
-            // also for an overuse that the detector reports only later. Let this overuse act as libwebrtc until it ends,
-            // as the history will not see its rise later either.
+            // also for an overuse that the detector reports only later. Let this overuse act as libwebrtc until it
+            // ends, as the history will not see its rise later either.
             self.drain_check_state = DrainCheckState::Cut;
             return Some(usage);
         }
