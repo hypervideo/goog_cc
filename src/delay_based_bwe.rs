@@ -81,7 +81,8 @@ impl Default for OveruseDrainCheckSettings {
     }
 }
 
-/// The one-way delays (receive time minus send time, clock offset included) of the packets in one feedback.
+/// The one-way delays (receive time minus send time, clock offset included) of the packets in one feedback, or in
+/// several when feedback without detector samples was merged into it.
 #[derive(Clone, Copy)]
 struct FeedbackDelays {
     newest_send_time: Timestamp,
@@ -172,7 +173,8 @@ pub struct DelayBasedBwe {
 
     overuse_drain_check: OveruseDrainCheckSettings,
     // The delays of each feedback, newest last, kept only with a `max_wait`. The history covers the packets sent in the
-    // last `RECENT_DELAY_WINDOW`, and at least the delay detector's window.
+    // last `RECENT_DELAY_WINDOW`, and at least the delay detector's window. A merged entry can keep a delay from
+    // somewhat further back.
     recent_delays: VecDeque<FeedbackDelays>,
     // The samples in the delay detector's window, one for each send time group. At low packet rates, the detector can
     // report a rise more than `RECENT_DELAY_WINDOW` after it began, and the history must still reach back before it.
@@ -329,8 +331,9 @@ impl DelayBasedBwe {
         let newest_send_time = newest.sent_packet.send_time;
         // Merge an entry without detector samples into the one before it once it is no longer the newest. The check
         // reads only the smallest delay, the newest send time and the samples of older entries. So every entry between
-        // the oldest and the newest holds a sample, and as samples come at most one per send time group, the history
-        // stays bounded whatever receive times the feedback reports.
+        // the oldest and the newest holds a sample. As each entry also needs a send time newer than the one before, the
+        // history holds at most our packets in the last `RECENT_DELAY_WINDOW`, the entries with the detector's window
+        // plus two samples before that, and the newest, whatever receive times the feedback reports.
         if self.recent_delays.len() >= 2
             && self
                 .recent_delays
