@@ -327,6 +327,28 @@ impl DelayBasedBwe {
             return;
         };
         let newest_send_time = newest.sent_packet.send_time;
+        // Merge an entry without detector samples into the one before it once it is no longer the newest. The check
+        // reads only the smallest delay, the newest send time and the samples of older entries. So every entry between
+        // the oldest and the newest holds a sample, and as samples come at most one per send time group, the history
+        // stays bounded whatever receive times the feedback reports.
+        if self.recent_delays.len() >= 2
+            && self
+                .recent_delays
+                .back()
+                .is_some_and(|last| last.detector_samples == 0)
+        {
+            let last = self
+                .recent_delays
+                .pop_back()
+                .expect("the history holds two entries");
+            let before = self
+                .recent_delays
+                .back_mut()
+                .expect("the history holds an entry");
+            before.newest_send_time = last.newest_send_time;
+            before.newest = last.newest;
+            before.min = before.min.min(last.min);
+        }
         // The detector's oldest sample compares a group with the one before it, and the feedback that holds the first
         // packet of that earlier group gets the sample before it. So keep two samples more than the window, before this
         // feedback, as the detector can first report overuse at any of its packets.
@@ -2231,6 +2253,48 @@ mod test {
                 vec![(50, RtcEventOveruseDrainCheck { cut: true })]
             )
         );
+    }
+
+    /// The history stays bounded whatever receive times the feedback reports,
+    /// as when a receiver controls them. Packets go out every 10ms, one per
+    /// feedback, for 100s. With one receive time for all of them, the detector
+    /// gets no sample. With a receive time that moves on by 1s every 100
+    /// packets, it gets one sample a second, so the detector's window of 20
+    /// samples spans 20s. The history then holds one entry and the newest, or
+    /// the 22 entries with the samples that it needs and the newest.
+    #[test]
+    fn overuse_drain_check_history_stays_bounded() {
+        let longest_history = |receive_ms: fn(i64) -> i64| {
+            let mut bwe = DelayBasedBwe::new(
+                &FieldTrials::default(),
+                Arc::new(RecordingRtcEventLog::default()),
+            );
+            bwe.set_overuse_drain_check_max_wait(Some(TimeDelta::from_millis(300)));
+            let start = Timestamp::from_seconds(100);
+            let mut longest = 0;
+            for i in 0..10_000 {
+                let receive_time = start + TimeDelta::from_millis(receive_ms(i));
+                let feedback = TransportPacketsFeedback {
+                    feedback_time: receive_time,
+                    packet_feedbacks: vec![PacketResult {
+                        sent_packet: SentPacket {
+                            send_time: start + TimeDelta::from_millis(10 * i),
+                            size: DataSize::from_bytes(MTU as _),
+                            sequence_number: i,
+                            ..Default::default()
+                        },
+                        receive_time,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                bwe.incoming_packet_feedback_vector(&feedback, None, None, None, false);
+                longest = longest.max(bwe.recent_delays.len());
+            }
+            longest
+        };
+        assert_eq!(longest_history(|_| 0), 2);
+        assert_eq!(longest_history(|i| 1000 * (i / 100)), 23);
     }
 
     /// A stream timeout ends a wait without an event, as it resets the delay
