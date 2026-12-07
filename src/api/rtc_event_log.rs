@@ -80,8 +80,9 @@ pub enum RtcEvent {
 /// [`OveruseDrainCheckSettings`](crate::OveruseDrainCheckSettings)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtcEventOveruseDrainCheck {
-    /// Whether the delay stayed high until the wait was over, so the estimate
-    /// dropped. `false` means the delay fell back and the estimate stayed.
+    /// Whether the delay stayed high until the wait was over, so the drain
+    /// check let the overuse cut the estimate. `false` means the delay fell
+    /// back and the drain check skipped the cut.
     pub cut: bool,
 }
 

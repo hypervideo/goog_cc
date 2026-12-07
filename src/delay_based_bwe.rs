@@ -260,6 +260,9 @@ impl DelayBasedBwe {
     }
 
     /// Records the smallest one-way delay of the packets in a feedback for the drain check.
+    ///
+    /// lessismore: it takes audio and video packets alike, also when `separate_audio` gives each its own detector.
+    /// Revisit when the drain check runs together with `separate_audio`.
     fn record_delay(&mut self, packets: &[PacketResult]) {
         // Skip the packets sent before the newest one of earlier feedback, as the delay detectors do. A late feedback
         // with packets from before a delay rise would make the delay look as if it fell back.
