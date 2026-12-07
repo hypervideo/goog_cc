@@ -3,8 +3,9 @@ use super::{AlrExperimentSettings, CongestionWindowConfig, VideoRateControlConfi
 use crate::{
     remote_bitrate_estimator::{BweBackOffFactor, EstimateBoundedIncrease},
     AlrDetectorConfig, BitrateEstimatorConfig, BweLossExperiment, BweSeparateAudioPacketsSettings,
-    LossBasedBweV2Config, ProbeControllerConfig, RobustThroughputEstimatorSettings,
-    RttBasedBackoffConfig, SafeResetOnRouteChange, TrendlineEstimatorSettings,
+    LossBasedBweV2Config, OveruseDrainCheckSettings, ProbeControllerConfig,
+    RobustThroughputEstimatorSettings, RttBasedBackoffConfig, SafeResetOnRouteChange,
+    TrendlineEstimatorSettings,
 };
 
 /// Current field trials for WebRTC that impact GoogCC.
@@ -91,6 +92,10 @@ pub struct FieldTrials {
     /// controller reports. When this is true, it limits the internal target
     /// like the delay-based estimate does.
     pub disable_receiver_limit_caps_only: bool,
+
+    /// Not a libwebrtc field trial: hyper.video's wait for a delay rise to fall back before the delay-based estimate
+    /// drops.
+    pub overuse_drain_check: OveruseDrainCheckSettings,
 }
 
 impl Default for FieldTrials {
@@ -120,6 +125,7 @@ impl Default for FieldTrials {
             bwe_throughput_window_config: BitrateEstimatorConfig::default(),
             loss_experiment: BweLossExperiment::default(),
             disable_receiver_limit_caps_only: false,
+            overuse_drain_check: OveruseDrainCheckSettings::default(),
         }
     }
 }

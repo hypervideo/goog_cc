@@ -76,9 +76,11 @@ pub use remote_bitrate_estimator::{
     AIMD_INCREASE_LIMIT_OFFSET,
 };
 pub use {
-    alr_detector::AlrDetectorConfig, bitrate_estimator::BitrateEstimatorConfig,
-    delay_based_bwe::BweSeparateAudioPacketsSettings,
-    goog_cc_network_control::SafeResetOnRouteChange, loss_based_bwe_v2::LossBasedBweV2Config,
+    alr_detector::AlrDetectorConfig,
+    bitrate_estimator::BitrateEstimatorConfig,
+    delay_based_bwe::{BweSeparateAudioPacketsSettings, OveruseDrainCheckSettings},
+    goog_cc_network_control::SafeResetOnRouteChange,
+    loss_based_bwe_v2::LossBasedBweV2Config,
     probe_controller::ProbeControllerConfig,
     robust_throughput_estimator::RobustThroughputEstimatorSettings,
     send_side_bandwidth_estimation::BweLossExperiment,

@@ -8,7 +8,7 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use crate::{
     api::{
@@ -38,6 +38,38 @@ impl Default for BweSeparateAudioPacketsSettings {
             time_threshold: TimeDelta::from_seconds(1),
         }
     }
+}
+
+/// Not in libwebrtc: hyper.video's check that a delay rise is a queue that we built before the estimate drops.
+///
+/// A queue that our own sending built stays until we send less. A delay spike from the path, such as a radio or Wi-Fi
+/// link that holds packets back for a moment, or another flow's burst, drains by itself. So when the delay detector
+/// reports overuse, the estimate holds for up to `max_wait` to see whether the delay falls back to where it was
+/// before the rise. It drops only if the delay does not fall back.
+#[derive(Clone, Debug)]
+pub struct OveruseDrainCheckSettings {
+    /// How long an overuse may wait for the delay to fall back. `None` drops the estimate at once, as libwebrtc does.
+    pub max_wait: Option<TimeDelta>,
+    /// How close the one-way delay of the latest feedback must come to the delay before the rise to count as fallen
+    /// back.
+    pub tolerance: TimeDelta,
+}
+
+impl Default for OveruseDrainCheckSettings {
+    fn default() -> Self {
+        Self {
+            max_wait: None,
+            tolerance: TimeDelta::from_millis(10),
+        }
+    }
+}
+
+/// An overuse that waits for the delay to fall back.
+#[derive(Clone, Copy)]
+struct PendingOveruse {
+    since: Timestamp,
+    /// The smallest one-way delay in the feedback of the [`DelayBasedBwe::RECENT_DELAY_WINDOW`] before the overuse.
+    delay_before: TimeDelta,
 }
 
 pub struct DelayBasedBweResult {
@@ -93,11 +125,19 @@ pub struct DelayBasedBwe {
     rate_control: AimdRateControl,
     prev_bitrate: DataRate,
     prev_state: BandwidthUsage,
+
+    overuse_drain_check: OveruseDrainCheckSettings,
+    // The feedback time and the smallest one-way delay (receive time minus send time, clock offset included) of each
+    // feedback in the last `RECENT_DELAY_WINDOW`, newest last.
+    recent_delays: VecDeque<(Timestamp, TimeDelta)>,
+    pending_overuse: Option<PendingOveruse>,
 }
 
 impl DelayBasedBwe {
     const STREAM_TIME_OUT: TimeDelta = TimeDelta::from_seconds(2);
     const SEND_TIME_GROUP_LENGTH: TimeDelta = TimeDelta::from_millis(5);
+    // Long enough to reach back before a delay rise that the detector needs a few hundred milliseconds to report.
+    const RECENT_DELAY_WINDOW: TimeDelta = TimeDelta::from_seconds(2);
 
     // This ssrc is used to fulfill the current API but will be removed
     // after the API has been changed.
@@ -127,6 +167,9 @@ impl DelayBasedBwe {
             rate_control: AimdRateControl::new(field_trials, true), // send_side
             prev_bitrate: DataRate::zero(),
             prev_state: BandwidthUsage::Normal,
+            overuse_drain_check: field_trials.overuse_drain_check.clone(),
+            recent_delays: VecDeque::new(),
+            pending_overuse: None,
 
             // Note: Not initialized in C++ but this avoids needing an Option
             audio_inter_arrival_delta: InterArrivalDelta::new(Self::SEND_TIME_GROUP_LENGTH),
@@ -179,6 +222,19 @@ impl DelayBasedBwe {
             // TODO(bugs.webrtc.org/10125): Design a better mechanism to safe-guard
             // against building very large network queues.
             return DelayBasedBweResult::default();
+        }
+        let min_delay = packet_feedback_vector
+            .iter()
+            .map(|packet| packet.receive_time - packet.sent_packet.send_time)
+            .min()
+            .expect("the feedback holds a packet");
+        self.recent_delays.push_back((msg.feedback_time, min_delay));
+        while self
+            .recent_delays
+            .front()
+            .is_some_and(|&(time, _)| msg.feedback_time - time > Self::RECENT_DELAY_WINDOW)
+        {
+            self.recent_delays.pop_front();
         }
         self.rate_control.set_in_application_limited_region(in_alr);
         self.rate_control
@@ -331,9 +387,10 @@ impl DelayBasedBwe {
         at_time: Timestamp,
     ) -> DelayBasedBweResult {
         let mut result = DelayBasedBweResult::default();
+        let usage = self.usage_after_drain_check(at_time);
 
         // Currently overusing the bandwidth.
-        if self.active_delay_detector_state() == BandwidthUsage::Overusing {
+        if usage == Some(BandwidthUsage::Overusing) {
             if let Some(acked_bitrate) = acked_bitrate {
                 if self
                     .rate_control
@@ -341,6 +398,7 @@ impl DelayBasedBwe {
                 {
                     result.updated = self.update_estimate(
                         at_time,
+                        BandwidthUsage::Overusing,
                         Some(acked_bitrate),
                         &mut result.target_bitrate,
                     );
@@ -358,16 +416,19 @@ impl DelayBasedBwe {
                 result.probe = false;
                 result.target_bitrate = self.rate_control.latest_estimate();
             }
-        } else if let Some(probe_bitrate) = probe_bitrate {
-            result.probe = true;
-            result.updated = true;
-            self.rate_control.set_estimate(probe_bitrate, at_time);
-            result.target_bitrate = self.rate_control.latest_estimate();
-        } else {
-            result.updated =
-                self.update_estimate(at_time, acked_bitrate, &mut result.target_bitrate);
-            result.recovered_from_overuse = recovered_from_overuse;
+        } else if let Some(usage) = usage {
+            if let Some(probe_bitrate) = probe_bitrate {
+                result.probe = true;
+                result.updated = true;
+                self.rate_control.set_estimate(probe_bitrate, at_time);
+                result.target_bitrate = self.rate_control.latest_estimate();
+            } else {
+                result.updated =
+                    self.update_estimate(at_time, usage, acked_bitrate, &mut result.target_bitrate);
+                result.recovered_from_overuse = recovered_from_overuse;
+            }
         }
+        // Otherwise, hold the estimate while an overuse waits for the delay to fall back.
         let detector_state: BandwidthUsage = self.active_delay_detector_state();
         if (result.updated && self.prev_bitrate != result.target_bitrate)
             || detector_state != self.prev_state
@@ -397,12 +458,53 @@ impl DelayBasedBwe {
     fn update_estimate(
         &mut self,
         at_time: Timestamp,
+        usage: BandwidthUsage,
         acked_bitrate: Option<DataRate>,
         target_rate: &mut DataRate,
     ) -> bool {
-        let input = RateControlInput::new(self.active_delay_detector_state(), acked_bitrate);
+        let input = RateControlInput::new(usage, acked_bitrate);
         *target_rate = self.rate_control.update(input, at_time);
         self.rate_control.valid_estimate()
+    }
+
+    /// Returns the detector state that the estimate acts on, or `None` to hold the estimate while an overuse waits
+    /// for the delay to fall back (see [`OveruseDrainCheckSettings`]).
+    fn usage_after_drain_check(&mut self, at_time: Timestamp) -> Option<BandwidthUsage> {
+        let usage = self.active_delay_detector_state();
+        let Some(max_wait) = self.overuse_drain_check.max_wait else {
+            return Some(usage);
+        };
+        let (_, latest_delay) = *self
+            .recent_delays
+            .back()
+            .expect("feedback with a packet comes first");
+        if usage == BandwidthUsage::Overusing && self.pending_overuse.is_none() {
+            let delay_before = self
+                .recent_delays
+                .iter()
+                .map(|&(_, delay)| delay)
+                .min()
+                .expect("feedback with a packet comes first");
+            self.pending_overuse = Some(PendingOveruse {
+                since: at_time,
+                delay_before,
+            });
+        }
+        let Some(pending) = self.pending_overuse else {
+            return Some(usage);
+        };
+        if latest_delay <= pending.delay_before + self.overuse_drain_check.tolerance {
+            // The delay fell back by itself: the path delivered all that we sent, so the rise was a spike and not a
+            // queue of ours. The detector can report overuse for a while longer, from the delays before the fall.
+            self.pending_overuse = None;
+            return (usage != BandwidthUsage::Overusing).then_some(usage);
+        }
+        if at_time - pending.since >= max_wait {
+            // The queue is still there. Drop the estimate, even if the detector has calmed down meanwhile.
+            self.pending_overuse = None;
+            return Some(BandwidthUsage::Overusing);
+        }
+        None
     }
 }
 
@@ -1471,6 +1573,65 @@ mod test {
             delay_based_events(0..2, None, Some(DataRate::from_kilobits_per_sec(500))),
             [(0, delay_based(500_000, BandwidthUsage::Normal))]
         );
+    }
+
+    /// Feeds packets sent 10ms apart, one per feedback, whose delays come from
+    /// `delay_ms`, with an acknowledged rate of 300kbps and the drain check's
+    /// `max_wait`. Returns the index of the first packet whose feedback changed
+    /// the estimate: without an estimate before, that is the first cut.
+    fn first_cut(max_wait: Option<TimeDelta>, delay_ms: impl Fn(i64) -> i64) -> Option<i64> {
+        let mut bwe = DelayBasedBwe::new(
+            &FieldTrials {
+                overuse_drain_check: OveruseDrainCheckSettings {
+                    max_wait,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Arc::new(RtcEventLogNull),
+        );
+        (0..60).find(|&i| {
+            let send_time = Timestamp::from_seconds(100) + TimeDelta::from_millis(10 * i);
+            let receive_time = send_time + TimeDelta::from_millis(delay_ms(i));
+            let feedback = TransportPacketsFeedback {
+                feedback_time: receive_time,
+                packet_feedbacks: vec![PacketResult {
+                    sent_packet: SentPacket {
+                        send_time,
+                        size: DataSize::from_bytes(MTU as _),
+                        sequence_number: i,
+                        ..Default::default()
+                    },
+                    receive_time,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let acked = Some(DataRate::from_kilobits_per_sec(300));
+            bwe.incoming_packet_feedback_vector(&feedback, acked, None, None, false)
+                .updated
+        })
+    }
+
+    /// With the drain check, an overuse waits for the delay to fall back. A
+    /// rise of 2ms per packet that drains from packet 30 on leaves the
+    /// estimate alone, though the detector reports overuse at packet 22 and
+    /// libwebrtc cuts there. A rise that goes on cuts at packet 47, the first
+    /// feedback 300ms after packet 22's.
+    #[test]
+    fn overuse_drain_check_cuts_only_a_delay_that_stays() {
+        let spike = |i: i64| {
+            if i <= 30 {
+                2 * i
+            } else {
+                (60 - 6 * (i - 30)).max(0)
+            }
+        };
+        let growing = |i: i64| 2 * i;
+        let wait = Some(TimeDelta::from_millis(300));
+        assert_eq!(first_cut(None, spike), Some(22));
+        assert_eq!(first_cut(wait, spike), None);
+        assert_eq!(first_cut(wait, growing), Some(47));
     }
 
     /// The delay detectors keep the configured trendline settings when the
