@@ -523,10 +523,10 @@ impl DelayBasedBwe {
         let Some(max_wait) = self.overuse_drain_check.max_wait else {
             return Some(usage);
         };
-        let (_, latest_delay) = *self
-            .recent_delays
-            .back()
-            .expect("feedback with a packet comes first");
+        // The history is empty only after packets without a finite send time.
+        let Some(&(_, latest_delay)) = self.recent_delays.back() else {
+            return Some(usage);
+        };
         let tolerance = self.overuse_drain_check.tolerance;
         let pending = match self.drain_check_state {
             DrainCheckState::Waiting(pending) => pending,
@@ -540,7 +540,7 @@ impl DelayBasedBwe {
                     .iter()
                     .map(|&(_, delay)| delay)
                     .min()
-                    .expect("feedback with a packet comes first");
+                    .expect("the history holds the latest delay");
                 if latest_delay <= delay_before + tolerance {
                     // The delay has fallen back already, as after a spike that drained while the detector still
                     // reports it. Hold the estimate, but start no wait, so that each wait logs one event.
