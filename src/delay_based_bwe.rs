@@ -70,6 +70,16 @@ impl Default for OveruseDrainCheckSettings {
     }
 }
 
+/// The one-way delays (receive time minus send time, clock offset included) of the packets in one feedback.
+#[derive(Clone, Copy)]
+struct FeedbackDelays {
+    newest_send_time: Timestamp,
+    /// The delay of the newest packet, where the delay stands now.
+    newest: TimeDelta,
+    /// The smallest delay.
+    min: TimeDelta,
+}
+
 /// Where the drain check stands in the detector's current overuse.
 #[derive(Clone, Copy)]
 enum DrainCheckState {
@@ -86,6 +96,9 @@ enum DrainCheckState {
 #[derive(Clone, Copy)]
 struct PendingOveruse {
     since: Timestamp,
+    /// The newest send time of the feedback that started the wait. Its earlier packets can be from before the rise, so
+    /// only later feedback can show that the delay fell back.
+    newest_send_time: Timestamp,
     /// The smallest one-way delay of the packets sent in the [`DelayBasedBwe::RECENT_DELAY_WINDOW`] before the
     /// overuse.
     delay_before: TimeDelta,
@@ -146,10 +159,9 @@ pub struct DelayBasedBwe {
     prev_state: BandwidthUsage,
 
     overuse_drain_check: OveruseDrainCheckSettings,
-    // For each feedback whose packets were sent in the last `RECENT_DELAY_WINDOW`: the newest send time and the
-    // smallest one-way delay (receive time minus send time, clock offset included), newest last. Kept only with a
-    // `max_wait`.
-    recent_delays: VecDeque<(Timestamp, TimeDelta)>,
+    // The delays of each feedback whose packets were sent in the last `RECENT_DELAY_WINDOW`, newest last. Kept only
+    // with a `max_wait`.
+    recent_delays: VecDeque<FeedbackDelays>,
     drain_check_state: DrainCheckState,
 }
 
@@ -266,32 +278,35 @@ impl DelayBasedBwe {
         )
     }
 
-    /// Records the smallest one-way delay of the packets in a feedback for the drain check.
+    /// Records the one-way delays of a feedback for the drain check.
     ///
     /// lessismore: it takes audio and video packets alike, also when `separate_audio` gives each its own detector.
     /// Revisit when the drain check runs together with `separate_audio`.
     fn record_delay(&mut self, packets: &[PacketResult]) {
         // Skip the packets sent before the newest one of earlier feedback, as the delay detectors do. A late feedback
         // with packets from before a delay rise would make the delay look as if it fell back.
-        let newest_before = self.recent_delays.back().map(|&(send_time, _)| send_time);
+        let newest_before = self
+            .recent_delays
+            .back()
+            .map(|delays| delays.newest_send_time);
         let fresh = || {
             packets.iter().filter(move |packet| {
                 newest_before.is_none_or(|time| packet.sent_packet.send_time > time)
             })
         };
-        let Some(newest) = fresh().map(|packet| packet.sent_packet.send_time).max() else {
+        let delay = |packet: &PacketResult| packet.receive_time - packet.sent_packet.send_time;
+        let Some(newest) = fresh().max_by_key(|packet| packet.sent_packet.send_time) else {
             return;
         };
-        let min_delay = fresh()
-            .map(|packet| packet.receive_time - packet.sent_packet.send_time)
-            .min()
-            .expect("a packet is fresh");
-        self.recent_delays.push_back((newest, min_delay));
-        while self
-            .recent_delays
-            .front()
-            .is_some_and(|&(send_time, _)| newest - send_time > Self::RECENT_DELAY_WINDOW)
-        {
+        let newest_send_time = newest.sent_packet.send_time;
+        self.recent_delays.push_back(FeedbackDelays {
+            newest_send_time,
+            newest: delay(newest),
+            min: fresh().map(delay).min().expect("a packet is fresh"),
+        });
+        while self.recent_delays.front().is_some_and(|delays| {
+            newest_send_time - delays.newest_send_time > Self::RECENT_DELAY_WINDOW
+        }) {
             self.recent_delays.pop_front();
         }
     }
@@ -524,7 +539,7 @@ impl DelayBasedBwe {
             return Some(usage);
         };
         // The history is empty only after packets without a finite send time.
-        let Some(&(_, latest_delay)) = self.recent_delays.back() else {
+        let Some(&latest) = self.recent_delays.back() else {
             return Some(usage);
         };
         let tolerance = self.overuse_drain_check.tolerance;
@@ -538,21 +553,24 @@ impl DelayBasedBwe {
                 let delay_before = self
                     .recent_delays
                     .iter()
-                    .map(|&(_, delay)| delay)
+                    .map(|delays| delays.min)
                     .min()
                     .expect("the history holds the latest delay");
-                if latest_delay <= delay_before + tolerance {
+                if latest.newest <= delay_before + tolerance {
                     // The delay has fallen back already, as after a spike that drained while the detector still
                     // reports it. Hold the estimate, but start no wait, so that each wait logs one event.
                     return None;
                 }
                 PendingOveruse {
                     since: at_time,
+                    newest_send_time: latest.newest_send_time,
                     delay_before,
                 }
             }
         };
-        if latest_delay <= pending.delay_before + tolerance {
+        if latest.newest_send_time > pending.newest_send_time
+            && latest.min <= pending.delay_before + tolerance
+        {
             // The delay fell back by itself: the path delivered all that we sent, so the rise was a spike and not a
             // queue of ours. The detector can report overuse for a while longer, from the delays before the fall.
             self.drain_check_state = DrainCheckState::Idle;
@@ -1806,6 +1824,36 @@ mod test {
                     .chain((82..100).step_by(2))
                     .collect(),
                 vec![(47, ended(true)), (82, ended(true))]
+            )
+        );
+    }
+
+    /// A queue that starts within a feedback waits, though that feedback also
+    /// holds packets from before the rise. Feedback comes every 16 packets, and
+    /// the delay steps from 0 to a standing 20ms at packet 20. libwebrtc cuts
+    /// at the feedback of packets 16 to 31, where the detector reports
+    /// overuse. The drain check waits from there and cuts at packet 63, though
+    /// the detector calmed down meanwhile.
+    #[test]
+    fn overuse_drain_check_waits_for_a_rise_within_a_feedback() {
+        let delay_ms = |i: i64| if i < 20 { 0 } else { 20 };
+        let feedbacks = || {
+            (0..100)
+                .collect::<Vec<i64>>()
+                .chunks(16)
+                .map(<[i64]>::to_vec)
+                .collect::<Vec<_>>()
+        };
+        let wait = Some(TimeDelta::from_millis(300));
+        assert_eq!(
+            drain_check_run(None, delay_ms, feedbacks()),
+            (vec![31], vec![])
+        );
+        assert_eq!(
+            drain_check_run(wait, delay_ms, feedbacks()),
+            (
+                vec![63],
+                vec![(63, RtcEventOveruseDrainCheck { cut: true })]
             )
         );
     }
