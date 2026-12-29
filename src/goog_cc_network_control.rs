@@ -101,6 +101,8 @@ pub struct GoogCcNetworkController {
     pacing_time_window: TimeDelta,
     min_total_allocated_bitrate: DataRate,
     max_padding_rate: DataRate,
+    app_limited_demand: DataRate,
+    last_holds_app_limited_cuts: bool,
 
     previously_in_alr: bool,
     last_is_bandwidth_limited: bool,
@@ -133,6 +135,11 @@ impl GoogCcNetworkController {
         debug_assert!(config.constraints.at_time.is_finite());
         let mut delay_based_bwe = DelayBasedBwe::new(&field_trials, event_log.clone());
         delay_based_bwe.set_min_bitrate(CONGESTION_CONTROLLER_MIN_BITRATE);
+        let app_limited_demand = config
+            .stream_based_config
+            .app_limited_demand
+            .unwrap_or(DataRate::zero());
+        delay_based_bwe.set_app_limited_demand(app_limited_demand);
 
         Self {
             safe_reset_on_route_change: field_trials.safe_reset_on_route_change.enabled,
@@ -186,6 +193,8 @@ impl GoogCcNetworkController {
                 .stream_based_config
                 .max_padding_rate
                 .unwrap_or(DataRate::zero()),
+            app_limited_demand,
+            last_holds_app_limited_cuts: false,
             previously_in_alr: false,
             last_is_bandwidth_limited: true,
             current_data_window: None,
@@ -331,12 +340,15 @@ impl GoogCcNetworkController {
             .get_application_limited_region_start_time()
             .is_none();
 
+        let holds_app_limited_cuts = self.delay_based_bwe.holds_app_limited_cuts(at_time);
+
         if (loss_based_target_rate != self.last_loss_based_target_rate)
             || (loss_based_state != self.last_loss_base_state)
             || (fraction_loss != self.last_estimated_fraction_loss)
             || (round_trip_time != self.last_estimated_round_trip_time)
             || (pushback_target_rate != self.last_pushback_target_rate)
             || (is_bandwidth_limited != self.last_is_bandwidth_limited)
+            || (holds_app_limited_cuts != self.last_holds_app_limited_cuts)
         {
             self.last_loss_based_target_rate = loss_based_target_rate;
             self.last_pushback_target_rate = pushback_target_rate;
@@ -344,6 +356,7 @@ impl GoogCcNetworkController {
             self.last_estimated_round_trip_time = round_trip_time;
             self.last_loss_base_state = loss_based_state;
             self.last_is_bandwidth_limited = is_bandwidth_limited;
+            self.last_holds_app_limited_cuts = holds_app_limited_cuts;
 
             self.alr_detector
                 .set_estimated_bitrate(loss_based_target_rate);
@@ -431,6 +444,10 @@ impl GoogCcNetworkController {
                 self.max_padding_rate
             };
         padding_rate = std::cmp::min(padding_rate, self.last_pushback_target_rate);
+        if self.last_holds_app_limited_cuts {
+            // Not in libwebrtc. On a link that got slow, padding up to the held estimate would fill the queue.
+            padding_rate = DataRate::zero();
+        }
         PacerConfig::create(at_time, pacing_rate, padding_rate, self.pacing_time_window)
     }
 
@@ -505,6 +522,8 @@ impl NetworkControllerInterface for GoogCcNetworkController {
             AcknowledgedBitrateEstimator::create(&self.field_trials);
         self.probe_bitrate_estimator = ProbeBitrateEstimator::new(self.event_log.clone());
         self.delay_based_bwe = DelayBasedBwe::new(&self.field_trials, self.event_log.clone());
+        self.delay_based_bwe
+            .set_app_limited_demand(self.app_limited_demand);
         self.bandwidth_estimation.on_route_change();
         self.probe_controller.reset(msg.at_time);
         let mut update = NetworkControlUpdate {
@@ -649,6 +668,12 @@ impl NetworkControllerInterface for GoogCcNetworkController {
             update.probe_cluster_configs = self
                 .probe_controller
                 .on_max_total_allocated_bitrate(max_total_allocated_bitrate, msg.at_time);
+        }
+
+        if let Some(app_limited_demand) = msg.app_limited_demand {
+            self.app_limited_demand = app_limited_demand;
+            self.delay_based_bwe
+                .set_app_limited_demand(app_limited_demand);
         }
 
         let mut pacing_changed: bool = false;
@@ -1436,6 +1461,68 @@ mod test {
             &mut current_time,
         );
         assert!(target_bitrate_after_delay.unwrap() < target_bitrate_before_delay.unwrap());
+    }
+
+    #[test]
+    fn app_limited_demand_bounds_the_cuts_of_a_delay_rise() {
+        const DEMAND: DataRate = DataRate::from_kilobits_per_sec(150);
+        const MAX_PADDING_RATE: DataRate = DataRate::from_kilobits_per_sec(20);
+        // The target and the pad rate at the end of the rise, and the pad rate that goes out once a hold is over.
+        let after_rise = |initial_demand, demand, change_route: bool| {
+            let mut now = Timestamp::from_millis(123);
+            let config = NetworkControllerConfig {
+                constraints: TargetRateConstraints {
+                    at_time: now,
+                    starting_rate: Some(INITIAL_BITRATE),
+                    ..Default::default()
+                },
+                stream_based_config: StreamsConfig {
+                    app_limited_demand: initial_demand,
+                    max_padding_rate: Some(MAX_PADDING_RATE),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut controller = GoogCcNetworkController::new(config, GoogCcConfig::default());
+            controller.on_network_availability(NetworkAvailability {
+                at_time: now,
+                network_available: true,
+            });
+            controller.on_streams_config(StreamsConfig {
+                at_time: now,
+                app_limited_demand: demand,
+                ..Default::default()
+            });
+            if change_route {
+                controller.on_network_route_change(create_route_change(now, None, None, None));
+            }
+            packet_transmission_and_feedback_block(&mut controller, 6_000, 0, &mut now);
+            // Every packet arrives 100ms after the one before, so the feedback takes 3s, within the hold.
+            let target =
+                packet_transmission_and_feedback_block(&mut controller, 1_500, 50, &mut now);
+            let pad_rate = controller.get_pacing_rates(now).pad_rate();
+            now += crate::APP_LIMITED_CUT_HOLD;
+            let update = controller.on_process_interval(ProcessInterval {
+                at_time: now,
+                pacer_queue: None,
+            });
+            let pad_rate_after_hold = update.pacer_config.map(|config| config.pad_rate());
+            (target.unwrap(), pad_rate, pad_rate_after_hold)
+        };
+
+        let held = (
+            crate::AIMD_DEFAULT_BACKOFF_FACTOR * DEMAND,
+            DataRate::zero(),
+            Some(MAX_PADDING_RATE),
+        );
+        assert_eq!(after_rise(None, Some(DEMAND), false), held);
+        // A new estimator after a route change keeps the demand, and so does an update without it.
+        assert_eq!(after_rise(None, Some(DEMAND), true), held);
+        assert_eq!(after_rise(Some(DEMAND), None, false), held);
+
+        let (target, pad_rate, _) = after_rise(None, None, false);
+        assert!(target < held.0);
+        assert_eq!(pad_rate, MAX_PADDING_RATE);
     }
 
     #[test]

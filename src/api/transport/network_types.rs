@@ -35,6 +35,23 @@ pub struct StreamsConfig {
     pub min_total_allocated_bitrate: Option<DataRate>,
     pub max_padding_rate: Option<DataRate>,
     pub max_total_allocated_bitrate: Option<DataRate>,
+
+    /// Not in libwebrtc: the most that the streams can use, set while that is little, as when a receiver shows its
+    /// videos in small tiles.
+    ///
+    /// On overuse, libwebrtc cuts its estimate to 85% of the throughput. That fits when the link limits the throughput.
+    /// Small streams limit it themselves, and send even less while a microphone is silent. So a delay spike can take
+    /// the estimate from megabits per second to less than the streams need, as each cut starts from what the cut
+    /// before it left.
+    ///
+    /// With this rate set, the delay-based cuts stop at 85% of it for
+    /// [`APP_LIMITED_CUT_HOLD`](crate::APP_LIMITED_CUT_HOLD) after the last cut that came while the estimate covered it.
+    /// The held estimate is a guess, so nothing is padded up to it meanwhile. When the overuse lasts longer, the link
+    /// carries less than the streams, and the estimate falls as in libwebrtc. The price is a queue that stands for
+    /// longer on a link that did get slower than the streams.
+    ///
+    /// Zero turns this off, as at the start, and `None` keeps the last value.
+    pub app_limited_demand: Option<DataRate>,
 }
 
 impl Default for StreamsConfig {
@@ -47,6 +64,7 @@ impl Default for StreamsConfig {
             min_total_allocated_bitrate: None,
             max_padding_rate: None,
             max_total_allocated_bitrate: None,
+            app_limited_demand: None,
         }
     }
 }

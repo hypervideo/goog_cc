@@ -155,6 +155,9 @@ pub struct AimdRateControl {
     // limited region (alr) is not detected.
     no_bitrate_increase_in_alr: bool,
     last_decrease: Option<DataRate>,
+    app_limited_demand: DataRate,
+    // When the last cut came while the estimate covered the demand.
+    last_cut_from_demand: Timestamp,
 
     // Field trials
     disable_estimate_bounded_increase: bool,
@@ -181,11 +184,20 @@ impl Default for AimdRateControl {
             no_bitrate_increase_in_alr: false,
             network_estimate: None,
             last_decrease: None,
+            app_limited_demand: DataRate::zero(),
+            last_cut_from_demand: Timestamp::minus_infinity(),
             disable_estimate_bounded_increase: false,
             use_current_estimate_as_min_upper_bound: true,
         }
     }
 }
+
+/// Not in libwebrtc: for how long the cuts stop at 85% of what small streams can use
+/// ([`StreamsConfig::app_limited_demand`](crate::transport::StreamsConfig::app_limited_demand)).
+///
+/// The delay spikes of a real call rose for up to about 2 s. In its replay, a hold of 2.5 s still let the last cuts of a
+/// spike through, and one of 4 s changed nothing.
+pub const APP_LIMITED_CUT_HOLD: TimeDelta = TimeDelta::from_seconds(3);
 
 impl AimdRateControl {
     const DEFAULT_RTT: TimeDelta = TimeDelta::from_millis(200);
@@ -299,6 +311,37 @@ impl AimdRateControl {
 
         self.change_bitrate(input, at_time);
         self.current_bitrate
+    }
+
+    /// See [`StreamsConfig::app_limited_demand`](crate::transport::StreamsConfig::app_limited_demand).
+    pub fn set_app_limited_demand(&mut self, demand: DataRate) {
+        self.app_limited_demand = demand;
+        if demand.is_zero() {
+            self.last_cut_from_demand = Timestamp::minus_infinity();
+        }
+    }
+
+    /// Whether the cuts stop at 85% of the demand at `at_time`.
+    ///
+    /// They do so for a while after the last cut that came while the estimate covered the demand, so that a link that
+    /// got slow does not keep the estimate up.
+    pub fn holds_app_limited_cuts(&self, at_time: Timestamp) -> bool {
+        at_time - self.last_cut_from_demand < APP_LIMITED_CUT_HOLD
+    }
+
+    /// The rate that a cut at `at_time` does not go below, zero for none.
+    fn app_limited_floor(&mut self, at_time: Timestamp) -> DataRate {
+        if !self.app_limited_demand.is_zero()
+            && self.bitrate_is_initialized
+            && self.current_bitrate >= self.app_limited_demand
+        {
+            self.last_cut_from_demand = at_time;
+        }
+        if self.holds_app_limited_cuts(at_time) {
+            self.beta * self.app_limited_demand
+        } else {
+            DataRate::zero()
+        }
     }
 
     pub fn set_in_application_limited_region(&mut self, in_alr: bool) {
@@ -426,6 +469,8 @@ impl AimdRateControl {
                         decreased_bitrate = self.beta * self.link_capacity.estimate();
                     }
                 }
+                // Not in libwebrtc.
+                decreased_bitrate = decreased_bitrate.max(self.app_limited_floor(at_time));
                 // Avoid increasing the rate when over-using.
                 if decreased_bitrate < self.current_bitrate {
                     new_bitrate = Some(decreased_bitrate);
@@ -649,6 +694,119 @@ mod test {
             aimd_rate_control.get_near_max_increase_rate_bps_per_second(),
             12_000.0
         );
+    }
+
+    /// Overuses every 200 ms, each with a throughput that follows the estimate down, as for a sender that never fills
+    /// the link. Returns the estimate after each.
+    fn overuse_while_app_limited(
+        aimd_rate_control: &mut AimdRateControl,
+        start: Timestamp,
+        duration: TimeDelta,
+    ) -> Vec<DataRate> {
+        let mut now = start;
+        let mut estimates = Vec::new();
+        while now - start < duration {
+            let throughput = aimd_rate_control
+                .latest_estimate()
+                .min(DataRate::from_kilobits_per_sec(250));
+            aimd_rate_control.update(
+                RateControlInput::new(BandwidthUsage::Overusing, Some(throughput)),
+                now,
+            );
+            estimates.push(aimd_rate_control.latest_estimate());
+            now += TimeDelta::from_millis(200);
+        }
+        estimates
+    }
+
+    #[test]
+    fn overuse_while_app_limited_cuts_from_the_demand() {
+        const DEMAND: DataRate = DataRate::from_kilobits_per_sec(300);
+        let mut aimd_rate_control = AimdRateControl::default();
+        aimd_rate_control.set_estimate(DataRate::from_kilobits_per_sec(3_000), INITIAL_TIME);
+        aimd_rate_control.set_app_limited_demand(DEMAND);
+
+        let held =
+            overuse_while_app_limited(&mut aimd_rate_control, INITIAL_TIME, APP_LIMITED_CUT_HOLD);
+        assert_eq!(held.len(), 15);
+        for estimate in held {
+            assert_eq!(estimate, FRACTION_AFTER_OVERUSE * DEMAND);
+        }
+
+        // The overuse outlasts the hold, so the link is slower than the streams.
+        let fallen = overuse_while_app_limited(
+            &mut aimd_rate_control,
+            INITIAL_TIME + APP_LIMITED_CUT_HOLD,
+            TimeDelta::from_seconds(1),
+        );
+        assert!(fallen[0] < FRACTION_AFTER_OVERUSE * DEMAND, "{fallen:?}");
+    }
+
+    #[test]
+    fn app_limited_hold_starts_again_once_the_estimate_recovers() {
+        const DEMAND: DataRate = DataRate::from_kilobits_per_sec(300);
+        let mut aimd_rate_control = AimdRateControl::default();
+        aimd_rate_control.set_app_limited_demand(DEMAND);
+        // The second spike starts within the hold of the first.
+        for start in [INITIAL_TIME, INITIAL_TIME + APP_LIMITED_CUT_HOLD / 2] {
+            aimd_rate_control.set_estimate(DataRate::from_kilobits_per_sec(3_000), start);
+            let held =
+                overuse_while_app_limited(&mut aimd_rate_control, start, APP_LIMITED_CUT_HOLD);
+            assert_eq!(*held.last().unwrap(), FRACTION_AFTER_OVERUSE * DEMAND);
+        }
+    }
+
+    #[test]
+    fn app_limited_hold_follows_the_demand() {
+        const DEMAND: DataRate = DataRate::from_kilobits_per_sec(300);
+        let mut aimd_rate_control = AimdRateControl::default();
+        aimd_rate_control.set_estimate(DataRate::from_kilobits_per_sec(3_000), INITIAL_TIME);
+        let mut now = INITIAL_TIME;
+        let mut last_cut = |demand: DataRate| {
+            aimd_rate_control.set_app_limited_demand(demand);
+            let duration = TimeDelta::from_seconds(1);
+            let estimates = overuse_while_app_limited(&mut aimd_rate_control, now, duration);
+            now += duration;
+            *estimates.last().unwrap()
+        };
+        assert_eq!(last_cut(DEMAND), FRACTION_AFTER_OVERUSE * DEMAND);
+        assert_eq!(last_cut(DEMAND / 2), FRACTION_AFTER_OVERUSE * (DEMAND / 2));
+        let off = last_cut(DataRate::zero());
+        assert!(off < FRACTION_AFTER_OVERUSE * (DEMAND / 2));
+        // Turning it off ended the hold, so that it does not come back with the demand.
+        assert!(last_cut(DEMAND) < off);
+    }
+
+    #[test]
+    fn overuse_cuts_from_the_throughput_without_a_covered_demand() {
+        const THROUGHPUT: DataRate = DataRate::from_kilobits_per_sec(200);
+        let cut_with_demand = |demand: DataRate| {
+            let mut aimd_rate_control = AimdRateControl::default();
+            aimd_rate_control.set_estimate(DataRate::from_kilobits_per_sec(400), INITIAL_TIME);
+            aimd_rate_control.set_app_limited_demand(demand);
+            aimd_rate_control.update(
+                RateControlInput::new(BandwidthUsage::Overusing, Some(THROUGHPUT)),
+                INITIAL_TIME,
+            );
+            aimd_rate_control.latest_estimate()
+        };
+        let libwebrtc_cut =
+            FRACTION_AFTER_OVERUSE * THROUGHPUT - DataRate::from_bits_per_sec(5_000);
+        // Off, and an estimate that was below the demand already, so that the link limits the streams.
+        assert_eq!(cut_with_demand(DataRate::zero()), libwebrtc_cut);
+        assert_eq!(
+            cut_with_demand(DataRate::from_kilobits_per_sec(401)),
+            libwebrtc_cut
+        );
+
+        // Before the first estimate, the initial rate covers nothing.
+        let mut aimd_rate_control = AimdRateControl::default();
+        aimd_rate_control.set_app_limited_demand(DataRate::from_kilobits_per_sec(300));
+        aimd_rate_control.update(
+            RateControlInput::new(BandwidthUsage::Overusing, Some(THROUGHPUT)),
+            INITIAL_TIME,
+        );
+        assert_eq!(aimd_rate_control.latest_estimate(), libwebrtc_cut);
     }
 
     #[test]

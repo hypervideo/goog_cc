@@ -222,6 +222,16 @@ impl DelayBasedBwe {
         self.rate_control.set_min_bitrate(min_bitrate);
     }
 
+    /// See [`StreamsConfig::app_limited_demand`](crate::transport::StreamsConfig::app_limited_demand).
+    pub fn set_app_limited_demand(&mut self, demand: DataRate) {
+        self.rate_control.set_app_limited_demand(demand);
+    }
+
+    /// See [`AimdRateControl::holds_app_limited_cuts`].
+    pub fn holds_app_limited_cuts(&self, at_time: Timestamp) -> bool {
+        self.rate_control.holds_app_limited_cuts(at_time)
+    }
+
     /* unused?
     pub fn trigger_overuse(
         &mut self,

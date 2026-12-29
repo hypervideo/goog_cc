@@ -31,3 +31,8 @@ I decided to create a [FieldTrials](experiments::FieldTrials) struct to represen
 
 **RTC_LOG has been replaced with [tracing].**
 Use [tracing_subscriber](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/index.html) to enable and configure the logger.
+
+**`StreamsConfig::app_limited_demand` is not in libwebrtc.**
+A sender that has little to send, such as a relay whose receiver shows small video tiles, sets it to that rate.
+A delay spike then does not cut the estimate below 85% of it for the first three seconds, and the sender pads nothing meanwhile.
+It is off by default.
