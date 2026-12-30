@@ -46,9 +46,10 @@ pub struct StreamsConfig {
     ///
     /// With this rate set, the delay-based cuts stop at 85% of it for
     /// [`APP_LIMITED_CUT_HOLD`](crate::APP_LIMITED_CUT_HOLD) after the last cut that came while the estimate covered it.
-    /// The held estimate is a guess, so nothing is padded up to it meanwhile. When the overuse lasts longer, the link
-    /// carries less than the streams, and the estimate falls as in libwebrtc. The price is a queue that stands for
-    /// longer on a link that did get slower than the streams.
+    /// The held estimate is a guess, so nothing is padded up to it meanwhile. When the overuse lasts longer, or when
+    /// packets that left close together arrive at less than this rate, the link carries less than the streams, and the
+    /// estimate falls as in libwebrtc. The price is a queue that stands for longer on a link that did get slower than
+    /// the streams.
     ///
     /// Zero turns this off, as at the start, and `None` keeps the last value.
     pub app_limited_demand: Option<DataRate>,

@@ -18,6 +18,7 @@ use crate::{
     },
     experiments::FieldTrials,
     remote_bitrate_estimator::{AimdRateControl, RateControlInput},
+    slow_link_detector::SlowLinkDetector,
     DelayIncreaseDetectorInterface, InterArrivalDelta, TrendlineEstimator,
     TrendlineEstimatorSettings,
 };
@@ -91,6 +92,8 @@ pub struct DelayBasedBwe {
     last_seen_packet: Timestamp,
     uma_recorded: bool,
     rate_control: AimdRateControl,
+    // Not in libwebrtc.
+    slow_link_detector: SlowLinkDetector,
     prev_bitrate: DataRate,
     prev_state: BandwidthUsage,
 }
@@ -125,6 +128,7 @@ impl DelayBasedBwe {
             last_seen_packet: Timestamp::minus_infinity(),
             uma_recorded: false,
             rate_control: AimdRateControl::new(field_trials, true), // send_side
+            slow_link_detector: SlowLinkDetector::default(),
             prev_bitrate: DataRate::zero(),
             prev_state: BandwidthUsage::Normal,
 
@@ -165,6 +169,12 @@ impl DelayBasedBwe {
         let mut recovered_from_overuse: bool = false;
         let mut prev_detector_state: BandwidthUsage = self.active_delay_detector_state();
         for packet_feedback in &packet_feedback_vector {
+            if self
+                .slow_link_detector
+                .on_packet(packet_feedback, self.rate_control.app_limited_demand())
+            {
+                self.rate_control.end_app_limited_hold();
+            }
             delayed_feedback = false;
             self.incoming_packet_feedback(packet_feedback, msg.feedback_time);
             if prev_detector_state == BandwidthUsage::Underusing

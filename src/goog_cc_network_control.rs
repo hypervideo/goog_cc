@@ -1526,6 +1526,62 @@ mod test {
     }
 
     #[test]
+    fn a_slow_link_ends_the_app_limited_hold() {
+        const DEMAND: DataRate = DataRate::from_kilobits_per_sec(150);
+        let mut now = Timestamp::from_millis(123);
+        let config = NetworkControllerConfig {
+            constraints: TargetRateConstraints {
+                at_time: now,
+                starting_rate: Some(INITIAL_BITRATE),
+                ..Default::default()
+            },
+            stream_based_config: StreamsConfig {
+                app_limited_demand: Some(DEMAND),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut controller = GoogCcNetworkController::new(config, GoogCcConfig::default());
+        controller.on_network_availability(NetworkAvailability {
+            at_time: now,
+            network_available: true,
+        });
+        // Sends 160 kbit/s, two packets at a time, and returns the last target.
+        let mut link_free = now;
+        let mut send = |link: DataRate, duration: TimeDelta| {
+            let mut target = None;
+            let end = now + duration;
+            while now < end {
+                for bytes in [200, 800] {
+                    link_free = link_free.max(now) + DataSize::from_bytes(bytes) / link;
+                    let packet =
+                        create_packet_result(link_free, now, bytes as usize, Default::default());
+                    controller.on_sent_packet(packet.sent_packet);
+                    let update =
+                        controller.on_transport_packets_feedback(TransportPacketsFeedback {
+                            feedback_time: link_free,
+                            packet_feedbacks: vec![packet],
+                            ..Default::default()
+                        });
+                    target = update.target_rate.map(|rate| rate.target_rate).or(target);
+                }
+                now += TimeDelta::from_millis(50);
+            }
+            target.unwrap()
+        };
+
+        let fast_link = DataRate::from_kilobits_per_sec(50_000);
+        assert!(send(fast_link, TimeDelta::from_seconds(6)) > DEMAND);
+        // The hold ends before its time is up.
+        let slow_link = DataRate::from_kilobits_per_sec(100);
+        let target = send(slow_link, TimeDelta::from_seconds(2));
+        assert!(
+            target < crate::AIMD_DEFAULT_BACKOFF_FACTOR * DEMAND,
+            "{target:?}"
+        );
+    }
+
+    #[test]
     fn limit_pacing_factor_to_upper_link_capacity() {
         let field_trials = FieldTrials {
             limit_pacing_factor_by_upper_link_capacity_estimate: true,

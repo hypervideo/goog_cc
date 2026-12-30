@@ -317,8 +317,17 @@ impl AimdRateControl {
     pub fn set_app_limited_demand(&mut self, demand: DataRate) {
         self.app_limited_demand = demand;
         if demand.is_zero() {
-            self.last_cut_from_demand = Timestamp::minus_infinity();
+            self.end_app_limited_hold();
         }
+    }
+
+    pub fn app_limited_demand(&self) -> DataRate {
+        self.app_limited_demand
+    }
+
+    /// Lets the cuts go below the demand again until the estimate covers it.
+    pub fn end_app_limited_hold(&mut self) {
+        self.last_cut_from_demand = Timestamp::minus_infinity();
     }
 
     /// Whether the cuts stop at 85% of the demand at `at_time`.
