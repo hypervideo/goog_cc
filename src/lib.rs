@@ -23,6 +23,12 @@
 //!
 //! **RTC_LOG has been replaced with [tracing].**
 //! Use [tracing_subscriber](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/index.html) to enable and configure the logger.
+//!
+//! **`StreamsConfig::app_limited_demand` is not in libwebrtc.**
+//! A sender that has little to send, such as a relay whose receiver shows small video tiles, sets it to that rate.
+//! Delay-based cuts then stop at 85% of it for three seconds after the last cut from an estimate that covered it, and the sender pads nothing meanwhile.
+//! The three seconds end early when packets that left close together show that the link is slower than that rate.
+//! It is off by default.
 
 mod api;
 mod logging;
@@ -48,6 +54,7 @@ mod probe_controller;
 mod remote_bitrate_estimator;
 mod robust_throughput_estimator;
 mod send_side_bandwidth_estimation;
+mod slow_link_detector;
 mod trendline_estimator;
 
 use acknowledged_bitrate_estimator::*;
@@ -73,7 +80,7 @@ pub use probe_bitrate_estimator::{
 };
 pub use remote_bitrate_estimator::{
     AIMD_DECREASE_OFFSET, AIMD_DEFAULT_BACKOFF_FACTOR, AIMD_INCREASE_LIMIT_FACTOR,
-    AIMD_INCREASE_LIMIT_OFFSET,
+    AIMD_INCREASE_LIMIT_OFFSET, APP_LIMITED_CUT_HOLD,
 };
 pub use {
     alr_detector::AlrDetectorConfig, bitrate_estimator::BitrateEstimatorConfig,
