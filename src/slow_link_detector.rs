@@ -8,8 +8,10 @@ use crate::api::{
 ///
 /// Even small streams send some packets close together, such as a video frame and the audio behind it. When they wait
 /// behind a queue, the gap between two arrivals is the time that the link needs for the second. A delay spike of a fast
-/// link holds them up together, so they still arrive at many times the demand. So do packets that a radio or a strong
-/// jitter bunches up, and a slow link can then go undetected.
+/// link holds them up together, so they still arrive at many times the demand.
+///
+/// A slow link can go undetected, and the hold of the cuts then lasts its full time: a radio or a strong jitter can
+/// bunch the packets up, and a sender can space them all too far apart to test the link.
 pub struct SlowLinkDetector {
     previous: Option<PacketResult>,
     /// The shortest way to the receiver, which includes the difference between the two clocks.
@@ -52,8 +54,8 @@ impl SlowLinkDetector {
         // The minimum rises by 1 ms per second, as the two clocks can drift apart.
         self.min_delay = previous_delay.min(self.min_delay + arrival_gap / 1_000);
 
-        if previous_delay - self.min_delay < Self::MIN_WAIT {
-            // The queue is gone. The next one starts a new count.
+        if demand.is_zero() || previous_delay - self.min_delay < Self::MIN_WAIT {
+            // There is no demand to compare with, or the queue is gone. The next one starts a new count.
             self.clear();
             return false;
         }
@@ -172,24 +174,34 @@ mod test {
 
     #[test]
     fn each_queue_has_its_own_count() {
-        // A demand can also come while packets wait.
-        for first_demand in [DEMAND, DataRate::zero()] {
-            let mut detector = SlowLinkDetector::default();
-            detector.on_packet(&packet(0, 0), first_demand);
-            // The link is slow for fewer packets than a rate needs,
-            for ms in (50..800).step_by(50) {
-                assert!(!detector.on_packet(&packet(ms, ms + 50), first_demand));
-                assert!(!detector.on_packet(&packet(ms, ms + 90), first_demand));
-            }
-            // the queue goes,
-            assert!(!detector.on_packet(&packet(900, 900), DEMAND));
-            assert!(!detector.on_packet(&packet(950, 950), DEMAND));
-            // and a delay spike of a fast link follows.
-            for ms in (1_000..1_300).step_by(50) {
-                assert!(!detector.on_packet(&packet(ms, ms + 50), DEMAND));
-                assert!(!detector.on_packet(&packet(ms, ms + 50), DEMAND));
-            }
+        let mut detector = SlowLinkDetector::default();
+        detector.on_packet(&packet(0, 0), DEMAND);
+        // The link is slow for fewer packets than a rate needs,
+        for ms in (50..800).step_by(50) {
+            assert!(!detector.on_packet(&packet(ms, ms + 50), DEMAND));
+            assert!(!detector.on_packet(&packet(ms, ms + 90), DEMAND));
         }
+        // the queue goes,
+        assert!(!detector.on_packet(&packet(900, 900), DEMAND));
+        assert!(!detector.on_packet(&packet(950, 950), DEMAND));
+        // and a delay spike of a fast link follows.
+        for ms in (1_000..1_300).step_by(50) {
+            assert!(!detector.on_packet(&packet(ms, ms + 50), DEMAND));
+            assert!(!detector.on_packet(&packet(ms, ms + 50), DEMAND));
+        }
+    }
+
+    #[test]
+    fn counts_nothing_without_a_demand() {
+        let mut detector = SlowLinkDetector::default();
+        detector.on_packet(&packet(0, 0), DataRate::zero());
+        // In a delay spike of a fast link, the packets are as far apart as the streams send them.
+        for ms in (50..=1_000).step_by(50) {
+            assert!(!detector.on_packet(&packet(ms, ms + 100), DataRate::zero()));
+        }
+        // The demand comes during the spike.
+        assert!(!detector.on_packet(&packet(1_050, 1_150), DEMAND));
+        assert!(!detector.on_packet(&packet(1_050, 1_150), DEMAND));
     }
 
     #[test]
